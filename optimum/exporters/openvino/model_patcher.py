@@ -105,6 +105,7 @@ if is_transformers_version(">=", "4.57"):
         Qwen3RMSNorm,
         Qwen3RotaryEmbedding,
     )
+    from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as qwen3_apply_rotary_pos_emb
     from transformers.models.qwen3.modeling_qwen3 import eager_attention_forward as qwen3_eager_attention_forward
     from transformers.models.qwen3.modeling_qwen3 import rotate_half as qwen3_rotate_half
 else:
@@ -9988,55 +9989,48 @@ class LlamaEagle3ForCausalLM(LlamaPreTrainedModel, GenerationMixin):
 
 def _dflash_attention_masks(
     attention_mask: torch.Tensor,
-    token_type_ids: torch.Tensor,
+    block_len: int,
     sliding_window: Optional[int],
     dtype: torch.dtype,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Additive [batch, 1, query_len, kv_len] masks for the full and the sliding-window layers.
+    """Additive masks for the full ([batch, 1, 1, kv_len]) and the sliding-window ([batch, 1, block_len, kv_len])
+    layers.
 
-    Queries are the new rows [context; block] and keys are [past; context; block]. Attention is causal,
-    except that block rows (token_type_ids == 1) also see the later block rows, which makes the block
-    bidirectional. These are the PagedAttentionExtension token_type_ids semantics: SDPAToPagedAttention
-    forwards token_type_ids because the masks depend on it, and it recognizes the sliding mask form
+    Queries are the block rows and keys are [past; context; block]. A block row may see every key: the context
+    is behind it and the block is bidirectional. So the full mask holds only the padding, and the sliding mask
+    adds the window. SDPAToPagedAttention recognizes the sliding mask form
     Select(.., Select(Unsqueeze(Unsqueeze(distance >= window)))) as the PagedAttentionExtension sliding_window.
     """
-    batch_size, kv_len = attention_mask.shape
-    query_len = token_type_ids.shape[1]
-    past_len = kv_len - query_len
+    kv_len = attention_mask.shape[1]
     device = attention_mask.device
     min_value = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
     zero = torch.tensor(0.0, dtype=dtype, device=device)
 
-    key_positions = torch.arange(kv_len, device=device)
-    query_positions = torch.arange(past_len, kv_len, device=device)
-    # cached keys are committed context, never block rows
-    past_token_types = torch.zeros((batch_size, past_len), dtype=token_type_ids.dtype, device=device)
-    key_token_types = torch.cat([past_token_types, token_type_ids], dim=1)
-    bidirectional = (token_type_ids[:, :, None] == 1) & (key_token_types[:, None, :] == 1)
-    future = key_positions[None, :] > query_positions[:, None]
-    padding = attention_mask[:, None, :] == 0
-    masked = ((future[None, :, :] & ~bidirectional) | padding)[:, None, :, :]
-
-    full_mask = torch.where(masked, min_value, zero)
+    padding = (attention_mask == 0)[:, None, None, :]
+    full_mask = torch.where(padding, min_value, zero)
     if sliding_window is None:
         return full_mask, None
+    key_positions = torch.arange(kv_len, device=device)
+    query_positions = torch.arange(kv_len - block_len, kv_len, device=device)
     outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
     window_mask = torch.where(outside_window.unsqueeze(0).unsqueeze(0), min_value, zero)
-    return full_mask, torch.where(masked, min_value, window_mask)
+    return full_mask, torch.where(padding, min_value, window_mask)
 
 
 # adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L185
 class Qwen3DFlashAttention(Qwen3Attention):
-    """Qwen3 attention in which only the block rows get a query.
+    """Qwen3 attention in which the context rows have keys and values only.
 
         rows     [ ctx ctx ctx | blk blk blk ]
         K, V     [ k   k   k   | k   k   k   ]   every row, cached with the stock concat
-        Q        [ 0   0   0   | q   q   q   ]   projected for block rows only
+        Q                      [ q   q   q   ]   block rows only
         output                 [ o   o   o   ]   block rows only
 
-    PagedAttention needs one query per key row, hence the zero queries. The mask carries the causal pattern
-    with a bidirectional block; is_causal is False so a missing mask never falls back to causal attention.
-    The cache keeps the block rows: the next step starts at the committed length and overwrites them.
+    Context and block rows are projected on separate paths that meet at the cache: [context K; block K]. There
+    SDPAToPagedAttention with the KV cache write option takes them apart again: PagedKVCacheWrite stores the
+    context rows and PagedAttentionExtension runs on the block rows. is_causal is False so a missing mask
+    never falls back to causal attention. The cache keeps the block rows: the caller drops them before the
+    next step.
     """
 
     def __init__(self, config: "Qwen3Config", layer_idx: int):
@@ -10046,39 +10040,42 @@ class Qwen3DFlashAttention(Qwen3Attention):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        block_states: torch.Tensor,
-        block_rows: torch.Tensor,
+        target_hidden: torch.Tensor,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+        target_position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         attention_mask: Optional[torch.Tensor],
         past_key_values: Optional[Cache] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.Tensor:
-        """hidden_states: [batch, seq, hidden], every row. block_states: [N, hidden], the block rows at the
-        flattened indices block_rows. Returns [N, hidden]."""
-        batch_size, seq_len = hidden_states.shape[:2]
+        """hidden_states: [batch, block_len, hidden], the block rows. target_hidden: [batch, context_len, hidden],
+        the context rows. Returns the block rows."""
         # literal head counts keep the head dimensions static for the GPU SDPA and RoPE fusions
         num_heads, num_kv_heads = self.config.num_attention_heads, self.config.num_key_value_heads
 
-        # keys and values for every row
-        kv_shape = (batch_size, seq_len, num_kv_heads, self.head_dim)
+        # block rows: queries, keys and values
+        batch_size, block_len = hidden_states.shape[:2]
+        query_shape = (batch_size, block_len, num_heads, self.head_dim)
+        kv_shape = (batch_size, block_len, num_kv_heads, self.head_dim)
+        query_states = self.q_norm(self.q_proj(hidden_states).view(query_shape)).transpose(1, 2)
         key_states = self.k_norm(self.k_proj(hidden_states).view(kv_shape)).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(kv_shape).transpose(1, 2)
         cos, sin = position_embeddings
-        key_states = key_states * cos.unsqueeze(1) + qwen3_rotate_half(key_states) * sin.unsqueeze(1)
+        query_states, key_states = qwen3_apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-        # queries for the block rows only, with RoPE at their positions
-        query_shape = (1, block_states.shape[0], num_heads, self.head_dim)
-        query_states = self.q_norm(self.q_proj(block_states).view(query_shape)).transpose(1, 2)
-        block_cos, block_sin = (t.flatten(0, 1).index_select(0, block_rows)[None] for t in (cos, sin))
-        query_states = query_states * block_cos.unsqueeze(1) + qwen3_rotate_half(query_states) * block_sin.unsqueeze(1)
-        # zero queries for the context rows: attention needs one query per key row
-        all_queries = query_states.new_zeros(batch_size * seq_len, num_heads, self.head_dim)
-        all_queries[block_rows] = query_states.transpose(1, 2)[0]
-        query_states = all_queries.view(batch_size, seq_len, num_heads, self.head_dim).transpose(1, 2)
+        # context rows: keys and values only. Each path takes its shape from its own rows: under
+        # PagedAttention the two hold different numbers of rows.
+        context_kv_shape = (*target_hidden.shape[:2], num_kv_heads, self.head_dim)
+        context_key_states = self.k_norm(self.k_proj(target_hidden).view(context_kv_shape)).transpose(1, 2)
+        context_value_states = self.v_proj(target_hidden).view(context_kv_shape).transpose(1, 2)
+        cos, sin = target_position_embeddings
+        context_key_states = context_key_states * cos.unsqueeze(1) + qwen3_rotate_half(
+            context_key_states
+        ) * sin.unsqueeze(1)
 
+        key_states = torch.cat([context_key_states, key_states], dim=2)
+        value_states = torch.cat([context_value_states, value_states], dim=2)
         if past_key_values is not None:
-            cache_kwargs = {"sin": sin, "cos": cos}
-            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx, cache_kwargs)
+            key_states, value_states = past_key_values.update(key_states, value_states, self.layer_idx)
         attention_interface = qwen3_eager_attention_forward
         if self.config._attn_implementation != "eager":
             attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
@@ -10093,9 +10090,9 @@ class Qwen3DFlashAttention(Qwen3Attention):
             sliding_window=self.sliding_window,
             **kwargs,
         )
-        # keep the block rows; o_proj runs on them only
-        attn_output = attn_output.reshape(batch_size * seq_len, num_heads * self.head_dim)
-        return self.o_proj(attn_output.index_select(0, block_rows))
+        # explicit size: -1 cannot be resolved for a step that has no block rows
+        attn_output = attn_output.reshape(batch_size, block_len, num_heads * self.head_dim)
+        return self.o_proj(attn_output)
 
 
 # adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L258
@@ -10112,24 +10109,20 @@ class Qwen3DFlashDecoderLayer(nn.Module):
         self,
         target_hidden: torch.Tensor,
         hidden_states: torch.Tensor,
-        block_rows: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        target_position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
-        # hidden_states holds only the block rows [N, hidden]: the norms, o_proj and MLP run on them alone.
+        # hidden_states holds only the block rows: the norms, o_proj and MLP run on them alone.
         # Context rows enter as target_hidden, which feeds only their keys and values.
         residual = hidden_states
-        block_states = self.input_layernorm(hidden_states)
-        # attention input of every row: target features, with the normalized block rows written in
-        attention_input = target_hidden.flatten(0, 1).clone()
-        attention_input[block_rows] = block_states
         hidden_states = self.self_attn(
-            hidden_states=attention_input.view_as(target_hidden),
-            block_states=block_states,
-            block_rows=block_rows,
+            hidden_states=self.input_layernorm(hidden_states),
+            target_hidden=target_hidden,
             position_embeddings=position_embeddings,
+            target_position_embeddings=target_position_embeddings,
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             **kwargs,
@@ -10176,7 +10169,6 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         attention_mask: Optional[torch.Tensor] = None,
         noise_embedding: Optional[torch.Tensor] = None,
         hidden_states: Optional[torch.Tensor] = None,
-        token_type_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: Optional[bool] = None,
         **kwargs,
@@ -10186,34 +10178,14 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
             context rows:  hidden_states   -> fc + norm -> K, V of every layer     (no query, no MLP)
             block rows:    noise_embedding -> full layers -> norm -> last_hidden_state
 
-        token_type_ids marks context rows (0) and block rows (1); hidden_states and noise_embedding then cover
-        all rows and each row reads the input of its type. Without token_type_ids, hidden_states holds only the
-        context rows and noise_embedding only the block rows. last_hidden_state covers all rows, zero in the
-        context rows.
+        hidden_states holds only the context rows and noise_embedding only the block rows; either may be empty.
+        position_ids covers [context; block] and attention_mask [past; context; block]. last_hidden_state
+        covers the block rows.
         """
-        if token_type_ids is None:
-            batch_size, ctx_len = hidden_states.shape[:2]
-            block_len = noise_embedding.shape[1]
-            device = noise_embedding.device
-            token_type_ids = torch.cat(
-                [
-                    torch.zeros((batch_size, ctx_len), dtype=torch.long, device=device),
-                    torch.ones((batch_size, block_len), dtype=torch.long, device=device),
-                ],
-                dim=1,
-            )
-            noise_embedding = torch.cat(
-                [noise_embedding.new_zeros(batch_size, ctx_len, noise_embedding.shape[-1]), noise_embedding], dim=1
-            )
-            hidden_states = torch.cat(
-                [hidden_states, hidden_states.new_zeros(batch_size, block_len, hidden_states.shape[-1])], dim=1
-            )
         noise_states = noise_embedding
-        # target features of every row; the layers use them only for the context rows' keys and values
+        # target features of the context rows; the layers use them only for keys and values
         target_hidden = self.hidden_norm(self.fc(hidden_states.to(noise_states.dtype)))
-        # indices of the block rows in flattened [batch * seq] order, which fits both [1, seq] (stateful SDPA)
-        # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk
-        block_rows = torch.nonzero(token_type_ids.flatten() == 1).squeeze(-1)
+        context_len, block_len = target_hidden.shape[1], noise_states.shape[1]
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         if use_cache:
             if past_key_values is None:
@@ -10226,36 +10198,33 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         if attention_mask is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             attention_mask = torch.ones(
-                (token_type_ids.shape[0], past_seen_tokens + token_type_ids.shape[1]),
+                (noise_states.shape[0], past_seen_tokens + context_len + block_len),
                 dtype=torch.long,
                 device=noise_states.device,
             )
         has_sliding_layers = any(layer.self_attn.sliding_window is not None for layer in self.layers)
         full_mask, sliding_mask = _dflash_attention_masks(
             attention_mask,
-            token_type_ids,
+            block_len,
             self.config.sliding_window if has_sliding_layers else None,
             noise_states.dtype,
         )
-        # cos/sin of every row: keys use all of them, queries pick the block rows
-        position_embeddings = self.rotary_emb(noise_states, position_ids)
-        # from here on the residual stream holds only the block rows
-        noise_states = noise_states.flatten(0, 1).index_select(0, block_rows)
+        # One split, right at the input: SDPAToPagedAttention replaces it with a position input per row group.
+        target_position_ids, block_position_ids = position_ids.split([context_len, block_len], dim=1)
+        position_embeddings = self.rotary_emb(noise_states, block_position_ids)
+        target_position_embeddings = self.rotary_emb(noise_states, target_position_ids)
         for layer in self.layers:
             noise_states = layer(
                 target_hidden=target_hidden,
                 hidden_states=noise_states,
-                block_rows=block_rows,
                 attention_mask=full_mask if layer.self_attn.sliding_window is None else sliding_mask,
                 past_key_values=past_key_values,
                 position_embeddings=position_embeddings,
+                target_position_embeddings=target_position_embeddings,
                 **kwargs,
             )
-        # write the block rows back into all rows; the caller ignores the context rows, which stay zero
-        last_hidden_state = target_hidden.new_zeros(target_hidden.shape).flatten(0, 1)
-        last_hidden_state[block_rows] = self.norm(noise_states)
         return BaseModelOutputWithPast(
-            last_hidden_state=last_hidden_state.view_as(target_hidden),
+            last_hidden_state=self.norm(noise_states),
             past_key_values=past_key_values if use_cache else None,
         )
 
@@ -10265,8 +10234,7 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
     """DFlash draft head exported as embeddings-in / hidden-states-out.
 
     The token embedding and lm_head are intentionally absent: the draft consumes ``inputs_embeds``
-    (produced from the target embedding) and emits the post-norm ``last_hidden_state`` of every row (zero in
-    the context rows).
+    (produced from the target embedding) for the block rows and emits their post-norm ``last_hidden_state``.
     OpenVINO GenAI selects each sequence's candidate rows (``dflash/candidate_position_offset`` rows
     into the block) and grafts the target lm_head onto them at load time.
     """
@@ -10277,7 +10245,6 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
         hidden_states: torch.Tensor,
         position_ids: torch.LongTensor,
         attention_mask: Optional[torch.Tensor] = None,
-        token_type_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: Optional[bool] = None,
         **kwargs,
@@ -10287,7 +10254,6 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
             noise_embedding=inputs_embeds,
             position_ids=position_ids,
             attention_mask=attention_mask,
-            token_type_ids=token_type_ids,
             past_key_values=past_key_values,
             use_cache=use_cache,
             **kwargs,
@@ -10297,25 +10263,26 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
 def _muse_glimmer_assistant_attention_forward(
     attention,
     hidden_states: torch.Tensor,
-    block_states: torch.Tensor,
-    block_rows: torch.Tensor,
+    target_hidden: torch.Tensor,
     position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    target_position_embeddings: Tuple[torch.Tensor, torch.Tensor],
     attention_mask: Optional[torch.Tensor],
     past_key_values: Optional[Cache] = None,
     **kwargs,
 ) -> torch.Tensor:
-    """MuseGlimmer drafter attention in which only the block rows get a query, as in ``Qwen3DFlashAttention``.
+    """MuseGlimmer drafter attention in which the context rows have keys and values only, as in
+    ``Qwen3DFlashAttention``.
 
-    hidden_states: [batch, seq, hidden], every row. block_states: [N, hidden], the block rows at the flattened
-    indices block_rows. Returns [N, hidden].
+    hidden_states: [batch, block_len, hidden], the block rows. target_hidden: [batch, context_len, hidden], the
+    context rows. Returns the block rows.
     """
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant import (
+        apply_rotary_pos_emb,
         eager_attention_forward,
         rotate_half,
     )
 
-    batch_size, seq_len = hidden_states.shape[:2]
     # literal head counts keep the head dimensions static for the GPU SDPA and RoPE fusions
     num_heads, num_kv_heads, head_dim = (
         attention.num_attention_heads,
@@ -10323,23 +10290,26 @@ def _muse_glimmer_assistant_attention_forward(
         attention.head_dim,
     )
 
-    # keys and values for every row
-    kv_shape = (batch_size, seq_len, num_kv_heads, head_dim)
+    # block rows: queries, keys and values
+    batch_size, block_len = hidden_states.shape[:2]
+    query_shape = (batch_size, block_len, num_heads, head_dim)
+    kv_shape = (batch_size, block_len, num_kv_heads, head_dim)
+    query_states = attention.q_norm(attention.q_proj(hidden_states).view(query_shape)).transpose(1, 2)
     key_states = attention.k_norm(attention.k_proj(hidden_states).view(kv_shape)).transpose(1, 2)
     value_states = attention.v_proj(hidden_states).view(kv_shape).transpose(1, 2)
     cos, sin = position_embeddings
-    key_states = key_states * cos.unsqueeze(1) + rotate_half(key_states) * sin.unsqueeze(1)
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
-    # queries for the block rows only, with RoPE at their positions
-    query_shape = (1, block_states.shape[0], num_heads, head_dim)
-    query_states = attention.q_norm(attention.q_proj(block_states).view(query_shape)).transpose(1, 2)
-    block_cos, block_sin = (t.flatten(0, 1).index_select(0, block_rows)[None] for t in (cos, sin))
-    query_states = query_states * block_cos.unsqueeze(1) + rotate_half(query_states) * block_sin.unsqueeze(1)
-    # zero queries for the context rows: attention needs one query per key row
-    all_queries = query_states.new_zeros(batch_size * seq_len, num_heads, head_dim)
-    all_queries[block_rows] = query_states.transpose(1, 2)[0]
-    query_states = all_queries.view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
+    # context rows: keys and values only. Each path takes its shape from its own rows: under PagedAttention
+    # the two hold different numbers of rows.
+    context_kv_shape = (*target_hidden.shape[:2], num_kv_heads, head_dim)
+    context_key_states = attention.k_norm(attention.k_proj(target_hidden).view(context_kv_shape)).transpose(1, 2)
+    context_value_states = attention.v_proj(target_hidden).view(context_kv_shape).transpose(1, 2)
+    cos, sin = target_position_embeddings
+    context_key_states = context_key_states * cos.unsqueeze(1) + rotate_half(context_key_states) * sin.unsqueeze(1)
 
+    key_states = torch.cat([context_key_states, key_states], dim=2)
+    value_states = torch.cat([context_value_states, value_states], dim=2)
     if past_key_values is not None:
         key_states, value_states = past_key_values.update(key_states, value_states, attention.layer_idx)
     attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -10355,34 +10325,30 @@ def _muse_glimmer_assistant_attention_forward(
         scaling=attention.scaling,
         **kwargs,
     )
-    # keep the block rows; o_proj runs on them only
-    attn_output = attn_output.reshape(batch_size * seq_len, num_heads * head_dim)
-    return attention.o_proj(attn_output.index_select(0, block_rows))
+    # explicit size: -1 cannot be resolved for a step that has no block rows
+    attn_output = attn_output.reshape(batch_size, block_len, num_heads * head_dim)
+    return attention.o_proj(attn_output)
 
 
 def _muse_glimmer_assistant_decoder_layer_forward(
     layer,
     target_hidden: torch.Tensor,
     hidden_states: torch.Tensor,
-    block_rows: torch.Tensor,
     position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    target_position_embeddings: Tuple[torch.Tensor, torch.Tensor],
     attention_mask: Optional[torch.Tensor],
     past_key_values: Optional[Cache] = None,
     **kwargs,
 ) -> torch.Tensor:
-    # hidden_states holds only the block rows [N, hidden]: the norms, o_proj and MLP run on them alone.
+    # hidden_states holds only the block rows: the norms, o_proj and MLP run on them alone.
     # Context rows enter as target_hidden, which feeds only their keys and values.
     residual = hidden_states
-    block_states = layer.input_layernorm(hidden_states)
-    # attention input of every row: target features, with the normalized block rows written in
-    attention_input = target_hidden.flatten(0, 1).clone()
-    attention_input[block_rows] = block_states
     hidden_states = _muse_glimmer_assistant_attention_forward(
         layer.self_attn,
-        attention_input.view_as(target_hidden),
-        block_states,
-        block_rows,
+        layer.input_layernorm(hidden_states),
+        target_hidden,
         position_embeddings,
+        target_position_embeddings,
         attention_mask,
         past_key_values,
         **kwargs,
@@ -10402,9 +10368,9 @@ def get_muse_glimmer_assistant_draft_model_class():
     while this module is imported eagerly.
 
     The class runs the native MuseGlimmer modules with the I/O of the Qwen3 DFlash draft export (see
-    ``Qwen3DFlashDraftModel.forward``): ``inputs_embeds``, ``hidden_states``, ``position_ids`` and
-    ``token_type_ids`` cover the new rows [context; block], and ``last_hidden_state`` covers every row, zero in
-    the context rows. The token embedding and lm_head are intentionally absent: the drafter borrows the target's.
+    ``Qwen3DFlashDraftModel.forward``): ``hidden_states`` holds the context rows and ``inputs_embeds`` the block
+    rows, ``position_ids`` covers [context; block], and ``last_hidden_state`` covers the block rows. The token
+    embedding and lm_head are intentionally absent: the drafter borrows the target's.
     """
     from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant import MuseGlimmerAssistantModel
 
@@ -10415,16 +10381,14 @@ def get_muse_glimmer_assistant_draft_model_class():
             hidden_states: torch.Tensor,
             position_ids: torch.LongTensor,
             attention_mask: torch.Tensor,
-            token_type_ids: torch.LongTensor,
             past_key_values: Optional[Cache] = None,
             use_cache: Optional[bool] = True,
             **kwargs,
         ) -> BaseModelOutputWithPast:
-            # target features of every row; the layers use them only for the context rows' keys and values
-            target_hidden = self.encoder(hidden_states.to(inputs_embeds.dtype))
-            # indices of the block rows in flattened [batch * seq] order, which fits both [1, seq] (stateful SDPA)
-            # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk
-            block_rows = torch.nonzero(token_type_ids.flatten() == 1).squeeze(-1)
+            noise_states = inputs_embeds
+            # target features of the context rows; the layers use them only for keys and values
+            target_hidden = self.encoder(hidden_states.to(noise_states.dtype))
+            context_len, block_len = target_hidden.shape[1], noise_states.shape[1]
             if use_cache and not isinstance(past_key_values, Cache):
                 # no config: the sliding layers keep every row, and the caller rolls the block rows back
                 past_key_values = DynamicCache(past_key_values)
@@ -10433,30 +10397,27 @@ def get_muse_glimmer_assistant_draft_model_class():
             has_sliding_layers = any(layer.self_attn.is_sliding for layer in self.layers)
             full_mask, sliding_mask = _dflash_attention_masks(
                 attention_mask,
-                token_type_ids,
+                block_len,
                 self.config.sliding_window + 1 if has_sliding_layers else None,
-                inputs_embeds.dtype,
+                noise_states.dtype,
             )
-            # cos/sin of every row: keys use all of them, queries pick the block rows
-            position_embeddings = self.rotary_emb(inputs_embeds, position_ids)
-            # from here on the residual stream holds only the block rows
-            noise_states = inputs_embeds.flatten(0, 1).index_select(0, block_rows)
+            # One split, right at the input: SDPAToPagedAttention replaces it with a position input per row group.
+            target_position_ids, block_position_ids = position_ids.split([context_len, block_len], dim=1)
+            position_embeddings = self.rotary_emb(noise_states, block_position_ids)
+            target_position_embeddings = self.rotary_emb(noise_states, target_position_ids)
             for layer in self.layers:
                 noise_states = _muse_glimmer_assistant_decoder_layer_forward(
                     layer,
                     target_hidden,
                     noise_states,
-                    block_rows,
                     position_embeddings,
+                    target_position_embeddings,
                     sliding_mask if layer.self_attn.is_sliding else full_mask,
                     past_key_values,
                     **kwargs,
                 )
-            # write the block rows back into all rows; the caller ignores the context rows, which stay zero
-            last_hidden_state = target_hidden.new_zeros(target_hidden.shape).flatten(0, 1)
-            last_hidden_state[block_rows] = self.norm(noise_states)
             return BaseModelOutputWithPast(
-                last_hidden_state=last_hidden_state.view_as(target_hidden),
+                last_hidden_state=self.norm(noise_states),
                 past_key_values=past_key_values if use_cache else None,
             )
 
@@ -10480,7 +10441,7 @@ class DSparkVanillaMarkovHead(nn.Module):
 class Qwen3DSparkForCausalLM(Qwen3DFlashForCausalLM):
     """DeepSpec Qwen3 DSpark draft head exported as embeddings-in / hidden-states-out.
 
-    The backbone is the DFlash one and also emits every row. Which block rows are candidates is the
+    The backbone is the DFlash one and also emits every block row. Which block rows are candidates is the
     runtime's choice: ``dflash/candidate_position_offset`` is 0 when the anchor row predicts the first
     draft token (``sample_from_anchor``) and 1 for the DFlash [anchor ; masks] layout. The Markov head,
     when present, is exported as a separate model and is not part of this backbone graph.

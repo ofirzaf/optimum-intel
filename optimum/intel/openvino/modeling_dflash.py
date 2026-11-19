@@ -219,11 +219,11 @@ class OVAssistantForCausalLM(OVBaseModel):
     model.generate(**inputs, max_new_tokens=64, assistant_model=assistant)
     ```
 
-    Each step of the exported IR runs the new rows [context; block]: `token_type_ids` marks context
-    rows (0), which read the target's concatenated hidden states (`hidden_states`), and block rows (1),
-    which read the diffusion window's embeddings (`inputs_embeds`). `last_hidden_state` covers every
-    row. `forward` follows the call signature of transformers' `DFlashTokenCandidateGenerator`. The KV
-    cache stores the block rows too, so `OVDFlashCache` crops them before the next step.
+    Each step of the exported IR takes the new context rows as the target's concatenated hidden states
+    (`hidden_states`) and the block rows as the diffusion window's embeddings (`inputs_embeds`), and
+    returns `last_hidden_state` for the block rows. `forward` follows the call signature of transformers'
+    `DFlashTokenCandidateGenerator`. The KV cache stores the block rows too, so `OVDFlashCache` crops them
+    before the next step.
     """
 
     export_feature = "text-generation-with-past"
@@ -237,9 +237,9 @@ class OVAssistantForCausalLM(OVBaseModel):
                 "`optimum-cli export openvino --task text-generation-with-past`, from a "
                 "checkpoint whose architecture optimum-intel exports as a drafter."
             )
-        if not self._compile_only and "token_type_ids" not in self.input_names:
+        if not self._compile_only and "token_type_ids" in self.input_names:
             raise ValueError(
-                f"The DFlash draft model in {self.model_save_dir} has no `token_type_ids` input. "
+                f"The DFlash draft model in {self.model_save_dir} has a `token_type_ids` input. "
                 "It was exported by an older optimum-intel; re-export it with the current one."
             )
         if (
@@ -297,40 +297,19 @@ class OVAssistantForCausalLM(OVBaseModel):
         self.compile()
         batch_size, context_len = context_hidden_states.shape[:2]
         block_len = noise_embeds.shape[1]
-        # Each row reads one of the two inputs; the other is zero there.
-        inputs_embeds = torch.cat(
-            [noise_embeds.new_zeros(batch_size, context_len, noise_embeds.shape[-1]), noise_embeds], 1
-        )
-        hidden_states = torch.cat(
-            [
-                context_hidden_states,
-                context_hidden_states.new_zeros(batch_size, block_len, context_hidden_states.shape[-1]),
-            ],
-            1,
-        )
-        token_type_ids = torch.cat(
-            [
-                torch.zeros(batch_size, context_len, dtype=torch.long),
-                torch.ones(batch_size, block_len, dtype=torch.long),
-            ],
-            1,
-        )
         inputs = {
-            "inputs_embeds": np.ascontiguousarray(inputs_embeds.numpy()),
-            "hidden_states": np.ascontiguousarray(hidden_states.numpy()),
+            "inputs_embeds": np.ascontiguousarray(noise_embeds.numpy()),
+            "hidden_states": np.ascontiguousarray(context_hidden_states.numpy()),
             "position_ids": np.ascontiguousarray(position_ids.numpy()),
             "attention_mask": np.ascontiguousarray(attention_mask.numpy()),
-            "token_type_ids": token_type_ids.numpy(),
         }
         if "beam_idx" in self.input_names:
             inputs["beam_idx"] = np.arange(batch_size, dtype=np.int32)
         self.request.start_async(inputs, share_inputs=True)
         self.request.wait()
         self._past_length += context_len + block_len
-        # The candidate generator expects the block rows only.
-        last_hidden_state = torch.from_numpy(
-            self.request.get_tensor("last_hidden_state").data[:, context_len:]
-        ).clone()
+        # The IR returns the block rows, which is what the candidate generator expects.
+        last_hidden_state = torch.from_numpy(self.request.get_tensor("last_hidden_state").data).clone()
         return BaseModelOutputWithPast(last_hidden_state=last_hidden_state)
 
 
