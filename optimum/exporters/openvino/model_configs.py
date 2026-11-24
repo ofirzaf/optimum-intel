@@ -564,7 +564,9 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
             common_inputs.pop("input_ids", None)
             # hidden_states holds the context rows and inputs_embeds the block rows, so the two differ in
             # length. position_ids covers [context; block] and attention_mask [past; context; block].
+            # token_type_ids marks the block rows (1), which attend to each other in both directions.
             common_inputs["inputs_embeds"] = {0: "batch_size", 1: "block_size"}
+            common_inputs["token_type_ids"] = {0: "batch_size", 1: "block_size"}
             common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
             common_inputs["position_ids"] = {0: "batch_size", 1: "context_length + block_size"}
             mask_length = "context_length + block_size"
@@ -595,7 +597,7 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     def overwrite_shape_and_generate_input(
         self, dummy_input_gen: DummyInputGenerator, input_name: str, framework: str, input_shapes: dict
     ):
-        if self.dflash and input_name in ("inputs_embeds", "position_ids", "attention_mask"):
+        if self.dflash and input_name in ("inputs_embeds", "token_type_ids", "position_ids", "attention_mask"):
             # The dummy block is one row longer than the dummy context, so tracing cannot mix up the two lengths.
             context_length = dummy_input_gen.sequence_length
             block_length = context_length + 1
@@ -603,6 +605,7 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
             past_length = context_length if self.use_past_in_inputs else 0
             lengths = {
                 "inputs_embeds": block_length,
+                "token_type_ids": block_length,
                 "position_ids": context_length + block_length,
                 "attention_mask": past_length + context_length + block_length,
             }
@@ -2603,6 +2606,7 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
         common_inputs = super().inputs
         common_inputs.pop("input_ids", None)
         common_inputs["inputs_embeds"] = {0: "batch_size", 1: "block_size"}
+        common_inputs["token_type_ids"] = {0: "batch_size", 1: "block_size"}
         common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
         common_inputs["position_ids"] = {0: "batch_size", 1: "context_length + block_size"}
         mask_length = "context_length + block_size"
@@ -2623,7 +2627,7 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
     def overwrite_shape_and_generate_input(
         self, dummy_input_gen: DummyInputGenerator, input_name: str, framework: str, input_shapes: dict
     ):
-        if input_name in ("inputs_embeds", "position_ids", "attention_mask"):
+        if input_name in ("inputs_embeds", "token_type_ids", "position_ids", "attention_mask"):
             # The dummy block is one row longer than the dummy context, so tracing cannot mix up the two lengths.
             context_length = dummy_input_gen.sequence_length
             block_length = context_length + 1
@@ -2631,6 +2635,7 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
             past_length = context_length if self.use_past_in_inputs else 0
             lengths = {
                 "inputs_embeds": block_length,
+                "token_type_ids": block_length,
                 "position_ids": context_length + block_length,
                 "attention_mask": past_length + context_length + block_length,
             }

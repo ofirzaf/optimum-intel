@@ -9989,32 +9989,41 @@ class LlamaEagle3ForCausalLM(LlamaPreTrainedModel, GenerationMixin):
 
 def _dflash_attention_masks(
     attention_mask: torch.Tensor,
-    block_len: int,
+    token_type_ids: torch.Tensor,
     sliding_window: Optional[int],
     dtype: torch.dtype,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Additive masks for the full ([batch, 1, 1, kv_len]) and the sliding-window ([batch, 1, block_len, kv_len])
-    layers.
+    """Additive [batch, 1, block_len, kv_len] masks for the full and the sliding-window layers.
 
-    Queries are the block rows and keys are [past; context; block]. A block row may see every key: the context
-    is behind it and the block is bidirectional. So the full mask holds only the padding, and the sliding mask
-    adds the window. SDPAToPagedAttention recognizes the sliding mask form
+    Queries are the block rows and keys are [past; context; block]. Attention is causal, except that block rows
+    (token_type_ids == 1) also see the later block rows, which makes the block bidirectional. These are the
+    PagedAttentionExtension token_type_ids semantics: SDPAToPagedAttention forwards token_type_ids because the
+    masks depend on it, and it recognizes the sliding mask form
     Select(.., Select(Unsqueeze(Unsqueeze(distance >= window)))) as the PagedAttentionExtension sliding_window.
     """
-    kv_len = attention_mask.shape[1]
+    batch_size, kv_len = attention_mask.shape
+    block_len = token_type_ids.shape[1]
+    past_len = kv_len - block_len
     device = attention_mask.device
     min_value = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
     zero = torch.tensor(0.0, dtype=dtype, device=device)
 
-    padding = (attention_mask == 0)[:, None, None, :]
-    full_mask = torch.where(padding, min_value, zero)
+    key_positions = torch.arange(kv_len, device=device)
+    query_positions = torch.arange(past_len, kv_len, device=device)
+    # cached keys and context rows are never block rows
+    past_token_types = torch.zeros((batch_size, past_len), dtype=token_type_ids.dtype, device=device)
+    key_token_types = torch.cat([past_token_types, token_type_ids], dim=1)
+    bidirectional = (token_type_ids[:, :, None] == 1) & (key_token_types[:, None, :] == 1)
+    future = key_positions[None, :] > query_positions[:, None]
+    padding = attention_mask[:, None, :] == 0
+    masked = ((future[None, :, :] & ~bidirectional) | padding)[:, None, :, :]
+
+    full_mask = torch.where(masked, min_value, zero)
     if sliding_window is None:
         return full_mask, None
-    key_positions = torch.arange(kv_len, device=device)
-    query_positions = torch.arange(kv_len - block_len, kv_len, device=device)
     outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
     window_mask = torch.where(outside_window.unsqueeze(0).unsqueeze(0), min_value, zero)
-    return full_mask, torch.where(padding, min_value, window_mask)
+    return full_mask, torch.where(masked, min_value, window_mask)
 
 
 # adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L185
@@ -10171,6 +10180,7 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         hidden_states: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: Optional[bool] = None,
+        token_type_ids: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         """Runs the draft over the new rows [context; block] of each sequence.
@@ -10179,8 +10189,8 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
             block rows:    noise_embedding -> full layers -> norm -> last_hidden_state
 
         hidden_states holds only the context rows and noise_embedding only the block rows; either may be empty.
-        position_ids covers [context; block] and attention_mask [past; context; block]. last_hidden_state
-        covers the block rows.
+        position_ids covers [context; block] and attention_mask [past; context; block]. token_type_ids covers
+        the block rows and is 1 on each of them. last_hidden_state covers the block rows.
         """
         noise_states = noise_embedding
         # target features of the context rows; the layers use them only for keys and values
@@ -10202,10 +10212,14 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
                 dtype=torch.long,
                 device=noise_states.device,
             )
+        if token_type_ids is None:
+            token_type_ids = torch.ones(
+                (noise_states.shape[0], block_len), dtype=torch.long, device=noise_states.device
+            )
         has_sliding_layers = any(layer.self_attn.sliding_window is not None for layer in self.layers)
         full_mask, sliding_mask = _dflash_attention_masks(
             attention_mask,
-            block_len,
+            token_type_ids,
             self.config.sliding_window if has_sliding_layers else None,
             noise_states.dtype,
         )
@@ -10247,6 +10261,7 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         use_cache: Optional[bool] = None,
+        token_type_ids: Optional[torch.LongTensor] = None,
         **kwargs,
     ) -> BaseModelOutputWithPast:
         return super().forward(
@@ -10256,6 +10271,7 @@ class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
             attention_mask=attention_mask,
             past_key_values=past_key_values,
             use_cache=use_cache,
+            token_type_ids=token_type_ids,
             **kwargs,
         )
 
@@ -10368,8 +10384,9 @@ def get_muse_glimmer_assistant_draft_model_class():
     while this module is imported eagerly.
 
     The class runs the native MuseGlimmer modules with the I/O of the Qwen3 DFlash draft export (see
-    ``Qwen3DFlashDraftModel.forward``): ``hidden_states`` holds the context rows and ``inputs_embeds`` the block
-    rows, ``position_ids`` covers [context; block], and ``last_hidden_state`` covers the block rows. The token
+    ``Qwen3DFlashDraftModel.forward``): ``hidden_states`` holds the context rows, ``inputs_embeds`` and
+    ``token_type_ids`` the block rows, ``position_ids`` covers [context; block], and ``last_hidden_state`` covers
+    the block rows. The token
     embedding and lm_head are intentionally absent: the drafter borrows the target's.
     """
     from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant import MuseGlimmerAssistantModel
@@ -10383,6 +10400,7 @@ def get_muse_glimmer_assistant_draft_model_class():
             attention_mask: torch.Tensor,
             past_key_values: Optional[Cache] = None,
             use_cache: Optional[bool] = True,
+            token_type_ids: Optional[torch.LongTensor] = None,
             **kwargs,
         ) -> BaseModelOutputWithPast:
             noise_states = inputs_embeds
@@ -10394,10 +10412,14 @@ def get_muse_glimmer_assistant_draft_model_class():
                 past_key_values = DynamicCache(past_key_values)
             # the window is inclusive, abs(q_idx - kv_idx) <= sliding_window, so it spans sliding_window + 1 keys:
             # https://github.com/huggingface/transformers/blob/v5.15.1/src/transformers/masking_utils.py#L146-L149
+            if token_type_ids is None:
+                token_type_ids = torch.ones(
+                    (noise_states.shape[0], block_len), dtype=torch.long, device=noise_states.device
+                )
             has_sliding_layers = any(layer.self_attn.is_sliding for layer in self.layers)
             full_mask, sliding_mask = _dflash_attention_masks(
                 attention_mask,
-                block_len,
+                token_type_ids,
                 self.config.sliding_window + 1 if has_sliding_layers else None,
                 noise_states.dtype,
             )

@@ -237,10 +237,10 @@ class OVAssistantForCausalLM(OVBaseModel):
                 "`optimum-cli export openvino --task text-generation-with-past`, from a "
                 "checkpoint whose architecture optimum-intel exports as a drafter."
             )
-        if not self._compile_only and "token_type_ids" in self.input_names:
+        if not self._compile_only and "hidden_states" in self.input_names and "token_type_ids" not in self.input_names:
             raise ValueError(
-                f"The DFlash draft model in {self.model_save_dir} has a `token_type_ids` input. "
-                "It was exported by an older optimum-intel; re-export it with the current one."
+                f"The DFlash draft model in {self.model_save_dir} has no `token_type_ids` input. "
+                "Re-export it with the current optimum-intel."
             )
         if (
             not getattr(config, "block_size", None)
@@ -302,6 +302,8 @@ class OVAssistantForCausalLM(OVBaseModel):
             "hidden_states": np.ascontiguousarray(context_hidden_states.numpy()),
             "position_ids": np.ascontiguousarray(position_ids.numpy()),
             "attention_mask": np.ascontiguousarray(attention_mask.numpy()),
+            # every block row is a block token
+            "token_type_ids": np.ones((batch_size, block_len), dtype=np.int64),
         }
         if "beam_idx" in self.input_names:
             inputs["beam_idx"] = np.arange(batch_size, dtype=np.int32)
