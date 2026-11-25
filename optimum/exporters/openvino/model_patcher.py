@@ -11825,8 +11825,13 @@ def qwen3_5_gated_delta_net_forward(
     cache_params=None,
     cache_position: Optional[torch.LongTensor] = None,
     attention_mask: Optional[torch.Tensor] = None,
+    cache=None,
     **kwargs,
 ):
+    # transformers >= 5.24 passes the cache as `cache`, earlier versions as `cache_params`
+    if cache_params is None:
+        cache_params = cache
+
     def apply_mask_to_padding_states(hidden_states, attention_mask):
         """
         Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
@@ -11945,6 +11950,12 @@ class Qwen3_5ModelPatcher(OVDecoderModelPatcher):
             self._text_model = self._model.model
             self._text_config = self._model.model.config
 
+        # transformers >= 5.24 takes the cache as `cache` instead of `past_key_values`. The new name must be passed
+        # explicitly: ModelPatcher drops the outermost decorator of the model forward, which can be the deprecation
+        # shim that maps the old name, and the forward then ignores `past_key_values` and creates an empty cache.
+        text_forward_parameters = inspect.signature(self._text_model.forward).parameters
+        cache_kwarg = "cache" if "cache" in text_forward_parameters else "past_key_values"
+
         # the patch is needed to include KV-cache, Conv, and SSM states in the inputs and outputs.
         def patched_forward(
             input_ids=None,
@@ -11981,8 +11992,8 @@ class Qwen3_5ModelPatcher(OVDecoderModelPatcher):
                     inputs_embeds=inputs_embeds,
                     attention_mask=attention_mask,
                     position_ids=position_ids,
-                    past_key_values=wrapped_cache_params,
                     use_cache=use_cache,
+                    **{cache_kwarg: wrapped_cache_params},
                 )
                 hidden_states = outputs_lm[0]
                 logits = self._model.lm_head(hidden_states)
@@ -11991,8 +12002,8 @@ class Qwen3_5ModelPatcher(OVDecoderModelPatcher):
                 causal_lm_output = self.model_orig_forward(
                     input_ids=input_ids,
                     attention_mask=attention_mask,
-                    past_key_values=wrapped_cache_params,
                     use_cache=use_cache,
+                    **{cache_kwarg: wrapped_cache_params},
                 )
                 logits = causal_lm_output.logits
                 past_kv = causal_lm_output.past_key_values
