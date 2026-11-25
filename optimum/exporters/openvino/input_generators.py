@@ -2329,6 +2329,31 @@ class DummyLfm3VlInputGenerator(DummyInputGenerator):
         return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
 
 
+class DummyInkling2LoopVisionInputGenerator(DummyInputGenerator):
+    """
+    Generates the `pixel_values` of the Inkling2 loop vision submodel, of shape (num_images, grid_height, grid_width,
+    patch_size * merge_size, patch_size * merge_size, num_channels): one pixel block per image token (as the image
+    processor returns them), on a 2D grid of image tokens.
+    """
+
+    SUPPORTED_INPUT_NAMES = ("pixel_values",)
+
+    # Any size works, height != width keeps the two axes from being mixed up in the traced graph.
+    GRID_HEIGHT = 3
+    GRID_WIDTH = 5
+
+    def __init__(self, task: str, normalized_config: NormalizedVisionConfig, batch_size: int = 2, **kwargs):
+        self.task = task
+        self.batch_size = batch_size
+        vision_config = normalized_config.config.vision_config
+        self.block_size = vision_config.patch_size * vision_config.spatial_merge_size
+        self.num_channels = vision_config.num_channels
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        shape = [self.batch_size, self.GRID_HEIGHT, self.GRID_WIDTH, self.block_size, self.block_size, self.num_channels]
+        return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+
+
 class DummyLfm3AudioInputGenerator(DummyInputGenerator):
     """
     Generates the inputs of the LFM3-Omni speech submodels: the speech encoder (`input_features`), the speech frame

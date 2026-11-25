@@ -63,6 +63,7 @@ from optimum.exporters.openvino.input_generators import (
     DummyGemma4VisionInputGenerator,
     DummyKokoroInputGenerator,
     DummyLfm3AudioInputGenerator,
+    DummyInkling2LoopVisionInputGenerator,
     DummyLfm3VlInputGenerator,
     DummyLLavaMultiModalProjectorInputGenerator,
     DummyMiniCPMV4_7LMInputGenerator,
@@ -177,6 +178,7 @@ from optimum.exporters.openvino.model_patcher import (
     InternLMModelPatcher,
     Inkling2LoopLanguageModelPatcher,
     Inkling2LoopModelPatcher,
+    Inkling2LoopVisionEmbeddingsPatcher,
     InternVL2ChatLangModelPatcher,
     InternVLChatImageEmbeddingModelPatcher,
     JaisModelPatcher,
@@ -8040,6 +8042,93 @@ class Inkling2LoopTextOpenVINOConfig(LFM2OpenVINOConfig):
             past_mask = torch.ones((attention_mask.shape[0], past_length), dtype=attention_mask.dtype)
             dummy_inputs["attention_mask"] = torch.cat([past_mask, attention_mask], dim=-1)
         return dummy_inputs
+
+
+@register_in_tasks_manager("inkling2_loop", *["image-text-to-text"], library_name="transformers")
+class Inkling2LoopOpenVINOConfig(BaseVLMOpenVINOConfig):
+    """
+    Inkling2 loop VLM, exported as three submodels: the vision tower with its merger for a batch of equal-size images
+    (`vision_embeddings`), the text embeddings and the language model, which takes `inputs_embeds` with the image
+    features already placed at the image tokens.
+    """
+
+    MIN_TRANSFORMERS_VERSION = "5.24.0"
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyInkling2LoopVisionInputGenerator,)
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: VLMConfigBehavior = VLMConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        self._orig_config = config
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {}
+        return {"pixel_values": {0: "num_images", 1: "grid_height", 2: "grid_width"}}
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {}
+        return {"last_hidden_state": {0: "num_images", 1: "num_image_tokens"}}
+
+    def with_behavior(
+        self,
+        behavior: Union[str, VLMConfigBehavior],
+    ):
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        text_config = self._orig_config.text_config
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            return get_vlm_text_embeddings_config(
+                "inkling2_loop_text", text_config, self.int_dtype, self.float_dtype
+            )
+
+        if behavior == VLMConfigBehavior.LANGUAGE:
+            return get_vlm_text_generation_config(
+                "inkling2_loop_text",
+                text_config,
+                self.int_dtype,
+                self.float_dtype,
+                model_patcher=Inkling2LoopLanguageModelPatcher,
+            )
+
+        return super().with_behavior(behavior)
+
+    def get_model_for_behavior(self, model, behavior: Union[str, VLMConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            # embedding lookup followed by its RMS norm, as the language model applies it to input_ids
+            text_embedding = model.get_input_embeddings()
+            text_embedding.config = model.config
+            return text_embedding
+
+        # the language model and vision patchers take the full model
+        return model
+
+    def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return super().patch_model_for_export(model, model_kwargs)
+        return Inkling2LoopVisionEmbeddingsPatcher(self, model, model_kwargs)
 
 
 @register_in_tasks_manager("lfm3_vl", *["image-text-to-text"], library_name="transformers")

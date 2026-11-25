@@ -9488,6 +9488,95 @@ class Inkling2LoopLanguageModelPatcher(_Inkling2LoopBasePatcher):
         self._set_patched_forward(patched_forward)
 
 
+def _inkling2_to_merge_block_order(grid, merge_size):
+    """(grid_h * merge_size, grid_w * merge_size, ...) in raster order -> flat, merge blocks in raster order."""
+    grid_h, grid_w = grid.shape[0] // merge_size, grid.shape[1] // merge_size
+    grid = grid.reshape(grid_h, merge_size, grid_w, merge_size, *grid.shape[2:]).transpose(1, 2)
+    return grid.reshape(grid_h * grid_w * merge_size * merge_size, *grid.shape[4:])
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2/modeling_inkling2.py#L1084
+# Patches `Inkling2VisionAttention.forward`: a batch of equal-size images instead of a flat sequence with `cu_seqlens`.
+def _inkling2_vision_attention_forward(attn, hidden_states, cos, sin):
+    from transformers.models.inkling2.modeling_inkling2 import apply_rotary_pos_emb_vision
+
+    # hidden_states: (num_images, seq_len, hidden_size), every image attends only to its own tokens
+    num_images, seq_len, _ = hidden_states.shape
+    shape = (num_images, seq_len, attn.num_heads, attn.head_dim)
+    query = attn.q_proj(hidden_states).view(shape)
+    key = attn.k_proj(hidden_states).view(shape)
+    value = attn.v_proj(hidden_states).view(shape)
+    query, key = apply_rotary_pos_emb_vision(query, key, cos, sin)
+    attn_output = F.scaled_dot_product_attention(query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
+    return attn.out_proj(attn_output.transpose(1, 2).reshape(num_images, seq_len, -1))
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2/modeling_inkling2.py#L1565
+# Patches `Inkling2VisionModel.forward` (+ embeddings and merger) for a batch of equal-size images: the grid comes
+# from the input shape, the position embeddings are resized in the graph (the transformers helper builds gather
+# indices equal to `F.interpolate`), and there is no `image_grid_thw`, `patch_index` or per-image attention split.
+# Needed to export vision as one submodel with a dynamic image count and grid.
+def inkling2_loop_vision_embeddings_forward(self, pixel_values):
+    """
+    Image features of `Inkling2LoopForConditionalGeneration` for images of the same size.
+
+    pixel_values: (num_images, grid_height, grid_width, patch_size * merge_size, patch_size * merge_size,
+        num_channels), the pixel block of every image token on the grid of image tokens.
+    Returns (num_images, grid_height * grid_width, text_hidden_size), image tokens in raster order.
+    """
+    vision_tower = self.model.vision_tower
+    embeddings = vision_tower.embeddings
+    merge_size, patch_size = embeddings.merge_size, embeddings.patch_size
+    num_images, grid_h, grid_w = pixel_values.shape[:3]
+    num_channels = pixel_values.shape[-1]
+    hidden_size = embeddings.position_embedding.embedding_dim
+
+    # patches of every image token, in merge-block order
+    patches = pixel_values.reshape(
+        num_images, grid_h * grid_w, merge_size, patch_size, merge_size, patch_size, num_channels
+    ).transpose(3, 4)
+    patches = patches.reshape(
+        num_images, grid_h * grid_w * merge_size * merge_size, patch_size * patch_size * num_channels
+    )
+    patch_embeddings = embeddings.patch_embedding(patches.to(embeddings.patch_embedding.weight.dtype))
+
+    # the learned (grid_size, grid_size) position table resized to the patch grid
+    grid_size = embeddings.grid_size
+    position_table = embeddings.position_embedding.weight.view(1, grid_size, grid_size, hidden_size).permute(0, 3, 1, 2)
+    position_embeddings = F.interpolate(
+        position_table.float(), size=(grid_h * merge_size, grid_w * merge_size), mode="bilinear", align_corners=False
+    )
+    position_embeddings = _inkling2_to_merge_block_order(position_embeddings[0].permute(1, 2, 0), merge_size)
+    patch_embeddings = patch_embeddings + position_embeddings.to(patch_embeddings.dtype)
+
+    # each image starts with a class token
+    cls_embedding = (embeddings.class_embedding + embeddings.cls_position_embedding).to(patch_embeddings.dtype)
+    hidden_states = torch.cat([cls_embedding.expand(num_images, 1, -1), patch_embeddings], dim=1)
+    hidden_states = vision_tower.pre_layernorm(hidden_states)
+
+    # rotary positions: patches are 1-indexed (row, col), the class token sits at (0, 0)
+    rows = torch.arange(1, grid_h * merge_size + 1)[:, None].expand(-1, grid_w * merge_size)
+    cols = torch.arange(1, grid_w * merge_size + 1)[None, :].expand(grid_h * merge_size, -1)
+    position_ids = _inkling2_to_merge_block_order(torch.stack([rows, cols], dim=-1), merge_size)
+    position_ids = torch.cat([torch.zeros(1, 2, dtype=position_ids.dtype), position_ids], dim=0)
+    cos, sin = vision_tower.rotary_emb(hidden_states, position_ids)
+
+    for layer in vision_tower.layers:
+        attn_output = _inkling2_vision_attention_forward(
+            layer.self_attn, layer.layernorm_before(hidden_states), cos, sin
+        )
+        hidden_states = hidden_states + layer.lambda_1 * attn_output
+        hidden_states = hidden_states + layer.lambda_2 * layer.mlp(layer.layernorm_after(hidden_states))
+
+    # the class tokens are dropped, the patches of every image token are merged
+    patch_states = hidden_states[:, 1:].reshape(num_images, grid_h * grid_w, merge_size * merge_size * hidden_size)
+    return vision_tower.merger(patch_states)
+
+
+class Inkling2LoopVisionEmbeddingsPatcher(_Lfm3ForwardReplacingPatcher):
+    _FORWARD = inkling2_loop_vision_embeddings_forward
+
+
 # Copied from https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L81
 def gpt_oss_forward(self, hidden_states: torch.Tensor, router_indices=None, routing_weights=None) -> torch.Tensor:
     batch_size = hidden_states.shape[0]
