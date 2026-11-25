@@ -2234,6 +2234,66 @@ class Lfm3DummyPastKeyValuesGenerator(Lfm2DummyPastKeyValuesGenerator):
         self.head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
 
 
+def inkling2_loop_cache_layout(config):
+    """
+    Cache layers of the Inkling2 loop language model, as a list of `(layer_idx, {conv_idx: number of conv states})`.
+
+    The loop layers run `loop_num_passes` times; every pass after the first has its own cache layers, appended after
+    the ones of the model layers (as transformers does). Each cache layer keeps the states of four short causal
+    convolutions (key, value, post-attention, post-MLP) and a key / value pair. The key and value convolutions of the
+    full attention layers have per-token taps and are exported as delay lines: one state per earlier token.
+    """
+    loop_layers = list(range(config.loop_layer_index_start, config.loop_layer_index_end))
+    layers = list(range(config.num_hidden_layers)) + loop_layers * (config.loop_num_passes - 1)
+    layout = []
+    for layer_idx in layers:
+        is_sliding = config.layer_types[layer_idx] == "hybrid_sliding"
+        num_kv_states = 1 if is_sliding else config.sconv_kernel_size - 1
+        layout.append((layer_idx, {0: num_kv_states, 1: num_kv_states, 2: 1, 3: 1}))
+    return layout
+
+
+def inkling2_loop_cache_shapes(config, batch_size: int, past_length: int):
+    """
+    Shapes of the flat `cache_params` of the Inkling2 loop language model: the conv states of every cache layer
+    `(batch_size, channels, kernel_size)`, followed by a key / value pair per cache layer
+    `(batch_size, num_key_value_heads, past_length, head_dim)`.
+    """
+    conv_shapes, key_value_shapes = [], []
+    for layer_idx, conv_states in inkling2_loop_cache_layout(config):
+        if config.layer_types[layer_idx] == "hybrid_sliding":
+            num_heads, head_dim = config.swa_num_key_value_heads, config.swa_head_dim
+        else:
+            num_heads, head_dim = config.num_key_value_heads, config.head_dim
+        channels = {0: num_heads * head_dim, 1: num_heads * head_dim, 2: config.hidden_size, 3: config.hidden_size}
+        kernels = {
+            0: config.sconv_kernel_size,
+            1: config.sconv_kernel_size,
+            2: config.conv_kernel_size,
+            3: config.conv_kernel_size,
+        }
+        for conv_idx, num_states in conv_states.items():
+            conv_shapes += [(batch_size, channels[conv_idx], kernels[conv_idx])] * num_states
+        key_value_shapes += [(batch_size, num_heads, past_length, head_dim)] * 2
+    return conv_shapes + key_value_shapes
+
+
+class Inkling2LoopDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
+    """
+    Generates the `cache_params` of the Inkling2 loop language model, see `inkling2_loop_cache_shapes`.
+    """
+
+    SUPPORTED_INPUT_NAMES = ("cache_params",)
+
+    def __init__(self, task, normalized_config, **kwargs):
+        super().__init__(task, normalized_config, **kwargs)
+        self.config = normalized_config.config
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        shapes = inkling2_loop_cache_shapes(self.config, self.batch_size, self.sequence_length)
+        return [self.random_float_tensor(shape, framework=framework, dtype=float_dtype) for shape in shapes]
+
+
 class DummyLfm3VlInputGenerator(DummyInputGenerator):
     """
     Generates the `pixel_values` of the LFM3-VL and LFM3-Omni vision encoder, of shape (num_images, grid_height,

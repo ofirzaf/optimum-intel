@@ -111,6 +111,7 @@ from optimum.exporters.openvino.input_generators import (
     FunASRDummyAudioInputGenerator,
     Gemma4DummyPastKeyValuesGenerator,
     GPTBigCodeDummyPastKeyValuesGenerator,
+    Inkling2LoopDummyPastKeyValuesGenerator,
     Lfm2DummyPastKeyValuesGenerator,
     Lfm3DummyPastKeyValuesGenerator,
     LTX2AudioVaeDecoderDummyInputGenerator,
@@ -136,6 +137,7 @@ from optimum.exporters.openvino.input_generators import (
     QwenImage21VaeDummyInputGenerator,
     SenseVoiceDummyInputGenerator,
     Zamba2DummyPastKeyValuesGenerator,
+    inkling2_loop_cache_layout,
 )
 from optimum.exporters.openvino.model_patcher import (
     AfmoeModelPatcher,
@@ -173,6 +175,8 @@ from optimum.exporters.openvino.model_patcher import (
     InputEmbeddingPatcher,
     InternLM2Patcher,
     InternLMModelPatcher,
+    Inkling2LoopLanguageModelPatcher,
+    Inkling2LoopModelPatcher,
     InternVL2ChatLangModelPatcher,
     InternVLChatImageEmbeddingModelPatcher,
     JaisModelPatcher,
@@ -7966,6 +7970,72 @@ class LFM3OpenVINOConfig(LFM2OpenVINOConfig):
         if self.use_past_in_inputs and "attention_mask" in dummy_inputs:
             num_conv_layers = self._normalized_config.layer_types.count("conv")
             past_length = dummy_inputs["cache_params"][num_conv_layers].shape[-2]
+            attention_mask = dummy_inputs["attention_mask"]
+            past_mask = torch.ones((attention_mask.shape[0], past_length), dtype=attention_mask.dtype)
+            dummy_inputs["attention_mask"] = torch.cat([past_mask, attention_mask], dim=-1)
+        return dummy_inputs
+
+
+@register_in_tasks_manager(
+    "inkling2_loop_text",
+    *[
+        "text-generation",
+        "text-generation-with-past",
+    ],
+    library_name="transformers",
+)
+class Inkling2LoopTextOpenVINOConfig(LFM2OpenVINOConfig):
+    """
+    Inkling2 loop language model, exported as a hybrid conv / KV cache model: every cache layer keeps the states of its
+    short causal convolutions and a full key / value cache (the window of the sliding attention layers is applied by
+    the attention mask). The loop layers have one cache layer per pass.
+    """
+
+    MIN_TRANSFORMERS_VERSION = "5.24.0"
+    MAX_TRANSFORMERS_VERSION = None
+    _MODEL_PATCHER = Inkling2LoopModelPatcher
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, Inkling2LoopDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = Inkling2LoopDummyPastKeyValuesGenerator
+
+    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
+        if direction not in ["inputs", "outputs"]:
+            raise ValueError(f'direction must either be "inputs" or "outputs", but {direction} was given')
+
+        if direction == "inputs":
+            decoder_sequence_name = "past_sequence_length"
+            cache_name_prefix = "cache_params.past"
+        else:
+            decoder_sequence_name = "past_sequence_length + sequence_length"
+            cache_name_prefix = "cache_params.present"
+
+        layout = inkling2_loop_cache_layout(self._normalized_config.config)
+        num_conv_states = sum(sum(conv_states.values()) for _, conv_states in layout)
+        for i in range(num_conv_states):
+            inputs_or_outputs[f"{cache_name_prefix}.conv.{i}"] = {0: "batch_size"}
+
+        for i in range(len(layout)):
+            inputs_or_outputs[f"{cache_name_prefix}.key.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+            inputs_or_outputs[f"{cache_name_prefix}.value.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        common_inputs = {
+            "input_ids": {0: "batch_size", 1: "sequence_length"},
+            # a distinct dimension name: same-named dimensions share one symbol in the converted model, and the mask
+            # is longer than input_ids at decoding steps
+            "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+            # absolute positions: the model has no RoPE, but scales queries and position bias with the position
+            "position_ids": {0: "batch_size", 1: "sequence_length"},
+        }
+        if self.use_past_in_inputs:
+            self.add_past_key_values(common_inputs, direction="inputs")
+        return common_inputs
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        dummy_inputs = super().generate_dummy_inputs(framework, **kwargs)
+        # the attention mask covers both the past and the new tokens
+        if self.use_past_in_inputs and "attention_mask" in dummy_inputs:
+            past_length = dummy_inputs["cache_params"][-1].shape[-2]
             attention_mask = dummy_inputs["attention_mask"]
             past_mask = torch.ones((attention_mask.shape[0], past_length), dtype=attention_mask.dtype)
             dummy_inputs["attention_mask"] = torch.cat([past_mask, attention_mask], dim=-1)

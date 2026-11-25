@@ -678,6 +678,7 @@ SSM_MODELS = [
     "qwen3_next",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "inkling2_loop_text",
 ]
 
 # GraniteMoeHybrid's `config.layer_types` used "mamba"/"attention" for transformers < 5.13 and later

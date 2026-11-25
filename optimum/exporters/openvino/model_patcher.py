@@ -63,6 +63,7 @@ from optimum.exporters.openvino.dflash_utils import (
     parse_and_validate_dflash_config,
     parse_and_validate_dspark_config,
 )
+from optimum.exporters.openvino.input_generators import inkling2_loop_cache_layout, inkling2_loop_cache_shapes
 from optimum.exporters.openvino.patching_utils import (
     ModelPatcher,
     eager_mask_without_vmap,
@@ -9164,6 +9165,327 @@ class Lfm3OmniAudioDecoderPatcher(_Lfm3ForwardReplacingPatcher):
         for name in ("_ov_decoder_lm_config", "_ov_irfft_basis"):
             if hasattr(self._model, name):
                 delattr(self._model, name)
+
+
+class Inkling2LoopCacheWrap:
+    """
+    The cache of the Inkling2 loop language model as flat tensor lists, see `inkling2_loop_cache_shapes`: the conv
+    states of every cache layer, followed by a key / value pair per cache layer. The replaced forwards below read
+    their states from it and write the new ones; the model's own forward only passes it along.
+    """
+
+    def __init__(self, config, cache_params, relative_distance):
+        layout = inkling2_loop_cache_layout(config)
+        # the model appends cache layers for the extra loop passes when there are `num_hidden_layers` of them
+        self.layers = [None] * len(layout)
+        self.conv_offsets, offset = [], 0
+        for _, conv_states in layout:
+            self.conv_offsets.append({})
+            for conv_idx, num_states in conv_states.items():
+                self.conv_offsets[-1][conv_idx] = offset
+                offset += num_states
+        if len(cache_params) != offset + 2 * len(layout):
+            raise ValueError(f"Expected {offset + 2 * len(layout)} cache tensors, got {len(cache_params)}")
+        self.conv_states = list(cache_params[:offset])
+        self.keys = list(cache_params[offset::2])
+        self.values = list(cache_params[offset + 1 :: 2])
+        self.new_conv_states = [None] * offset
+        self.new_keys = [None] * len(layout)
+        self.new_values = [None] * len(layout)
+        self.relative_distance = relative_distance
+
+    def conv_slot(self, layer_idx, conv_idx, lag=0):
+        return self.conv_offsets[layer_idx][conv_idx] + lag
+
+    # Called as `Cache.update(key_states, value_states, layer_idx, kwargs=kwargs)` since transformers v5.24
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+        self.new_keys[layer_idx] = torch.cat([self.keys[layer_idx], key_states], dim=2)
+        self.new_values[layer_idx] = torch.cat([self.values[layer_idx], value_states], dim=2)
+        return self.new_keys[layer_idx], self.new_values[layer_idx]
+
+    def present(self):
+        if None in self.new_conv_states or None in self.new_keys or None in self.new_values:
+            raise RuntimeError("Not every cache state of the Inkling2 loop model was written during the forward pass")
+        present_key_values = list(self.new_conv_states)
+        for key, value in zip(self.new_keys, self.new_values):
+            present_key_values.extend([key, value])
+        return present_key_values
+
+
+def _inkling2_loop_cache(cache):
+    # A missing cache must not be silently replaced by the stateless branch: the states would be exported unused
+    if not isinstance(cache, Inkling2LoopCacheWrap):
+        raise RuntimeError(f"Inkling2 loop export expects its cache wrap, got {type(cache).__name__}")
+    return cache
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L347
+# Patches `Inkling2LoopShortConvolution.forward`: one `ov_causal_conv1d` on an explicit state replaces the cache and
+# kernel branches. Needed to trace one path for prefill and decode, in the form fused into PagedCausalConv1D.
+def inkling2_loop_short_conv_forward(
+    self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs
+):
+    cache = _inkling2_loop_cache(cache)
+    slot = cache.conv_slot(self.layer_idx + cache_offset, self.conv_idx)
+    # conv_mask zeroes the padded tokens, it is all ones for decoding steps
+    stream = (hidden_states * conv_mask).transpose(1, 2)
+    conv_out, cache.new_conv_states[slot] = ov_causal_conv1d(
+        cache.conv_states[slot], stream, self.conv1d.weight, self.conv1d.bias
+    )
+    return (conv_out.transpose(1, 2) + hidden_states) / math.sqrt(self.conv_kernel_size + 1)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L415
+# Patches `Inkling2LoopDynamicShortConvolution.forward`: the taps of this convolution depend on the token, so it is
+# not one convolution op. The stream delayed by 1 .. kernel_size - 1 tokens is produced by causal convolutions with
+# constant one-hot kernels (delay lines, each with its own state), the per-token blend is a plain multiply and sum.
+def inkling2_loop_dynamic_short_conv_forward(
+    self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs
+):
+    cache = _inkling2_loop_cache(cache)
+    batch_size, seq_len, hidden_size = hidden_states.shape
+    kernel_size = self.conv_kernel_size
+    dynamic_weights = self.weight_proj(dynamic_input).view(batch_size, seq_len, self.num_heads, 1, kernel_size)
+    # weights[..., lag] is the tap of the token `lag` steps back
+    weights = self.static_weight.T.view(self.num_heads, -1, kernel_size) + dynamic_weights
+
+    stream = (hidden_states * conv_mask).transpose(1, 2)
+    taps = [stream]
+    for lag in range(1, kernel_size):
+        slot = cache.conv_slot(self.layer_idx + cache_offset, self.conv_idx, lag - 1)
+        one_hot = torch.zeros(hidden_size, 1, kernel_size, dtype=hidden_states.dtype)
+        one_hot[:, 0, kernel_size - 1 - lag] = 1.0
+        delayed, cache.new_conv_states[slot] = ov_causal_conv1d(cache.conv_states[slot], stream, one_hot, None)
+        taps.append(delayed)
+    windows = torch.stack(taps, dim=-1).transpose(1, 2)
+    conv_out = (windows * weights.reshape(batch_size, seq_len, hidden_size, kernel_size)).sum(-1)
+    return (conv_out + hidden_states) / math.sqrt(2 * kernel_size + 1)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L111
+# Patches `eager_attention_forward` of the Inkling2 loop modeling file.
+# - Decoder attention (with sinks): `mask + bias` is added in one Add and the sink logit is appended in the form
+#   traced for gpt-oss, so that the attention is fused into a ScaledDotProductAttention with sinks.
+# - Residual attention over the block states (no sinks, a few rows per token, no cache): written with the softmax
+#   over the second-to-last axis, so that it is not fused into ScaledDotProductAttention, which SDPAToPagedAttention
+#   would otherwise try to convert.
+def inkling2_loop_attention_forward(
+    module, query, key, value, attention_mask, scaling, dropout=0.0, position_bias=None, sinks=None, **kwargs
+):
+    if sinks is None:
+        scores = torch.matmul(key, query.transpose(-1, -2)) * scaling
+        attn_weights = F.softmax(scores, dim=-2).transpose(-1, -2)
+        return torch.matmul(attn_weights, value).transpose(1, 2).contiguous(), attn_weights
+
+    from transformers.models.inkling2_loop.modeling_inkling2_loop import repeat_kv as inkling2_loop_repeat_kv
+
+    key_states = inkling2_loop_repeat_kv(key, module.num_key_value_groups)
+    value_states = inkling2_loop_repeat_kv(value, module.num_key_value_groups)
+    scores = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    scores = scores + (attention_mask + position_bias)
+    batch_size, num_heads, seq_len, _ = query.shape
+    combined_logits = torch.cat([scores, sinks.expand(batch_size, num_heads, seq_len, 1)], dim=-1)
+    combined_logits = combined_logits - combined_logits.max(dim=-1, keepdim=True).values
+    attn_weights = F.softmax(combined_logits, dim=-1)[..., :-1]
+    return torch.matmul(attn_weights, value_states).transpose(1, 2).contiguous(), attn_weights
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L1249
+# Patches `get_relative_distance` of the Inkling2 loop modeling file: the distances are computed once with the masks.
+def inkling2_loop_get_relative_distance(inputs_embeds, cache, is_sliding):
+    return _inkling2_loop_cache(cache).relative_distance
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L820
+# Patches `Inkling2LoopSparseMoeBlock.forward` with the vectorized form used for Qwen3.5-MoE: every expert on every
+# token, weighted by the scattered routing weights. Needed for tracing; the CPU and GPU plugins turn this form into
+# an execution of the selected experts only. The model's own gate (`act_fn`) is kept.
+def inkling2_loop_sparse_moe_block_forward(self, hidden_states):
+    num_experts = self.experts.num_experts
+    batch_size, sequence_length, hidden_dim = hidden_states.shape
+    hidden_states = hidden_states.view(-1, hidden_dim)
+
+    # router returns (logits, scores, indices)
+    _, routing_weights, selected_experts = self.gate(hidden_states)
+    new_routing_weights = torch.zeros(batch_size * sequence_length, num_experts, dtype=routing_weights.dtype)
+    new_routing_weights.scatter_(dim=1, index=selected_experts, src=routing_weights)
+
+    hidden_states = hidden_states.repeat(num_experts, 1)
+    hidden_states = hidden_states.view(num_experts, -1, hidden_dim)
+
+    gate_proj, up_proj = self.experts.gate_up_proj.chunk(2, dim=-2)
+    gate = torch.bmm(hidden_states, gate_proj.transpose(1, 2))
+    up = torch.bmm(hidden_states, up_proj.transpose(1, 2))
+    next_states = torch.bmm(self.experts.act_fn(gate, up), self.experts.down_proj.transpose(1, 2))
+    next_states = next_states.view(num_experts, batch_size, -1, hidden_dim)
+    next_states = next_states * new_routing_weights.transpose(0, 1).view(num_experts, batch_size, -1)[..., None]
+    return next_states.sum(dim=0).view(batch_size, sequence_length, hidden_dim)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L1308
+# Wraps `Inkling2LoopTextModel.forward`: the model's own forward runs (loop passes, block residuals, message gates)
+# on a flat `cache_params`, with the masks built in the graph. Must run with the patches of `_Inkling2LoopBasePatcher`.
+def inkling2_loop_language_model_forward(
+    text_model, lm_head, logit_softcap, inputs_embeds, attention_mask, position_ids, cache_params=None
+):
+    config = text_model.config
+    batch_size, seq_len, _ = inputs_embeds.shape
+    dtype = inputs_embeds.dtype
+
+    if cache_params is None:
+        cache_params = [torch.zeros(shape, dtype=dtype) for shape in inkling2_loop_cache_shapes(config, batch_size, 0)]
+    num_conv_states = sum(sum(conv_states.values()) for _, conv_states in inkling2_loop_cache_layout(config))
+
+    # The positions and masks below are written in the forms that SDPAToPagedAttention recognizes (as for LFM3): the
+    # past length is read from the sequence axis of the KV cache. The sliding attention layers keep a full KV cache,
+    # their window is applied by the mask.
+    past_len = cache_params[num_conv_states].shape[2]
+    if attention_mask is None:
+        attention_mask = torch.ones(batch_size, past_len + seq_len, dtype=torch.int64)
+    if position_ids is None:
+        position_ids = torch.arange(past_len, past_len + seq_len).unsqueeze(0)
+    query_positions = torch.arange(past_len, past_len + seq_len)
+    key_positions = torch.arange(attention_mask.shape[-1])
+    causal = key_positions[None, :] <= query_positions[:, None]
+    allowed = causal[None, None] & attention_mask[:, None, None, :].bool()
+    # torch.finfo(torch.float16).min is used as -inf to stay finite for fully masked (padded) rows in f16 inference
+    min_value = torch.finfo(torch.float16).min
+    full_mask = torch.zeros_like(allowed, dtype=dtype).masked_fill(~allowed, min_value)
+    distance = query_positions[:, None] - key_positions[None, :]
+    out_of_window = distance >= torch.tensor(config.sliding_window_size, dtype=distance.dtype)
+    window_mask = torch.where(out_of_window[None, None], min_value, torch.zeros((), dtype=dtype))
+    masks = {
+        "full_attention": full_mask,
+        "sliding_attention": torch.where(~allowed, min_value, window_mask),
+        # the padding mask of the new tokens, multiplied into the input of every convolution: this
+        # attention_mask -> Slice -> Unsqueeze -> Multiply form is removed by SDPAToPagedAttention
+        "linear_attention": attention_mask[:, -seq_len:, None].to(dtype),
+    }
+
+    cache = Inkling2LoopCacheWrap(config, cache_params, distance[None, None])
+    outputs = text_model(inputs_embeds=inputs_embeds, attention_mask=masks, position_ids=position_ids, cache=cache)
+    # lm_head must be called as a module: for 16-bit models the weights of nn.Linear are replaced by placeholders
+    # during tracing (see openvino.frontend.pytorch.patch_model.__make_16bit_traceable)
+    logits = logit_softcap(lm_head(outputs.last_hidden_state).float())
+    return logits, cache.present()
+
+
+class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
+    """
+    Installs the replaced forwards of the Inkling2 loop language model for the time of the export: on the short
+    convolutions and MoE blocks of `self._text_model`, and on two functions of the modeling file.
+    """
+
+    def __enter__(self):
+        import transformers.models.inkling2_loop.modeling_inkling2_loop as modeling
+
+        super().__enter__()
+        if self._text_model.config._attn_implementation not in (None, "eager"):
+            raise ValueError("Inkling2 loop export supports only the eager attention implementation")
+        self._modeling = modeling
+        self._orig_modeling_functions = {
+            name: getattr(modeling, name) for name in ("eager_attention_forward", "get_relative_distance")
+        }
+        modeling.eager_attention_forward = inkling2_loop_attention_forward
+        modeling.get_relative_distance = inkling2_loop_get_relative_distance
+        module_forwards = {
+            modeling.Inkling2LoopShortConvolution: inkling2_loop_short_conv_forward,
+            modeling.Inkling2LoopDynamicShortConvolution: inkling2_loop_dynamic_short_conv_forward,
+            modeling.Inkling2LoopSparseMoeBlock: inkling2_loop_sparse_moe_block_forward,
+        }
+        self._patched_modules = []
+        for module in self._text_model.modules():
+            if type(module) in module_forwards:
+                module._orig_forward = module.forward
+                module.forward = types.MethodType(module_forwards[type(module)], module)
+                self._patched_modules.append(module)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        for name, function in self._orig_modeling_functions.items():
+            setattr(self._modeling, name, function)
+        for module in self._patched_modules:
+            module.forward = module._orig_forward
+            del module._orig_forward
+
+
+class Inkling2LoopModelPatcher(_Inkling2LoopBasePatcher):
+    """
+    Patches the Inkling2 loop language model (`Inkling2LoopForCausalLM`) for export as a hybrid conv / KV cache model.
+    The cache is passed in and out as a flat `cache_params` list, see `inkling2_loop_cache_shapes`.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(config, model, model_kwargs)
+        self._text_model = model.model
+
+        def patched_forward(
+            input_ids: Optional[torch.LongTensor] = None,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            cache_params=None,
+            inputs_embeds: Optional[torch.FloatTensor] = None,
+        ):
+            if inputs_embeds is None:
+                inputs_embeds = self._text_model.embed_tokens(input_ids)
+            logits, present_key_values = inkling2_loop_language_model_forward(
+                self._text_model,
+                self._model.lm_head,
+                self._model.logit_softcap,
+                inputs_embeds,
+                attention_mask,
+                position_ids,
+                cache_params,
+            )
+            outputs = {"logits": logits}
+            if cache_params is not None:
+                outputs["present_key_values"] = present_key_values
+            return outputs
+
+        self._set_patched_forward(patched_forward)
+
+
+class Inkling2LoopLanguageModelPatcher(_Inkling2LoopBasePatcher):
+    """
+    Patches the language model of the Inkling2 loop VLM (`Inkling2LoopForConditionalGeneration`), it takes
+    `inputs_embeds` with already merged image features.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(config, model, model_kwargs)
+        self._text_model = model.model.language_model
+
+        def patched_forward(
+            inputs_embeds: torch.FloatTensor,
+            attention_mask: Optional[torch.Tensor] = None,
+            position_ids: Optional[torch.LongTensor] = None,
+            cache_params=None,
+        ):
+            logits, present_key_values = inkling2_loop_language_model_forward(
+                self._text_model,
+                self._model.lm_head,
+                self._model.logit_softcap,
+                inputs_embeds,
+                attention_mask,
+                position_ids,
+                cache_params,
+            )
+            outputs = {"logits": logits}
+            if cache_params is not None:
+                outputs["present_key_values"] = present_key_values
+            return outputs
+
+        self._set_patched_forward(patched_forward)
 
 
 # Copied from https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L81
