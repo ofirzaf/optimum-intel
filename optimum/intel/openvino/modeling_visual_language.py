@@ -8724,6 +8724,101 @@ class _OVLfm3VlForCausalLM(OVModelForVisualCausalLM):
         return processor(text=[text_prompt], images=image, videos=video, return_tensors="pt")
 
 
+class _OVInkling2LoopForCausalLM(OVModelForVisualCausalLM):
+    """
+    Inkling2 loop VLM. The image processor returns one pixel block per image token (`pixel_values`) and the grid of
+    image tokens of every image (`image_grid_thw`); the vision submodel takes the blocks of one image size on their
+    grid, and its features replace the image placeholder tokens. The language model is a hybrid conv / attention model
+    with 1D positions.
+    """
+
+    def get_vision_embeddings(self, pixel_values, grid_thw=None, **kwargs):
+        if grid_thw is None:
+            raise ValueError("`image_grid_thw` is required with pixel values for Inkling2")
+        pixel_values = torch.as_tensor(pixel_values, dtype=torch.float32)
+        features = []
+        offset = 0
+        for temporal, height, width in grid_thw.tolist():
+            num_tokens = temporal * height * width
+            blocks = pixel_values[offset : offset + num_tokens]
+            offset += num_tokens
+            # the image processor emits the blocks of an image in raster order, as the vision submodel expects
+            blocks = blocks.view(temporal, height, width, *blocks.shape[1:])
+            image_features = torch.from_numpy(self.vision_embeddings(blocks).last_hidden_state)
+            features.append(image_features.reshape(-1, image_features.shape[-1]))
+        if offset != pixel_values.shape[0]:
+            raise ValueError("pixel values and image_grid_thw disagree")
+        return torch.cat(features, dim=0)
+
+    def get_multimodal_embeddings(
+        self,
+        input_ids,
+        pixel_values=None,
+        attention_mask=None,
+        position_ids=None,
+        image_grid_thw=None,
+        **kwargs,
+    ):
+        inputs_embeds = kwargs.pop("inputs_embeds", None)
+        if inputs_embeds is None:
+            inputs_embeds = torch.from_numpy(self.get_text_embeddings(input_ids))
+        if pixel_values is not None:
+            image_embeds = self.get_vision_embeddings(pixel_values, image_grid_thw)
+            image_mask = input_ids == self.config.image_token_id
+            if int(image_mask.sum()) != image_embeds.shape[0]:
+                raise ValueError("image token count does not match the image features")
+            inputs_embeds[image_mask] = image_embeds.to(inputs_embeds.dtype)
+        return inputs_embeds, attention_mask, position_ids
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        past_key_values=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        attention_mask=None,
+        **kwargs,
+    ):
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+        if past_key_values is not None:
+            # image features are merged into the prompt only at the prefill step
+            model_inputs["pixel_values"] = None
+        return model_inputs
+
+    @staticmethod
+    def preprocess_inputs(
+        text: str,
+        image: Optional["Image"] = None,
+        processor: Optional[AutoImageProcessor] = None,
+        tokenizer: Optional[PreTrainedTokenizer] = None,
+        config: Optional[PretrainedConfig] = None,
+        video: Optional["VideoInput"] = None,
+        audio: Optional[np.ndarray] = None,
+    ):
+        if processor is None:
+            raise ValueError("Processor is required.")
+        if video is not None or audio is not None:
+            raise ValueError("Video and audio inputs are not supported")
+        content = []
+        if image is not None:
+            content.append({"type": "image", "image": image})
+        content.append({"type": "text", "text": text})
+        return processor.apply_chat_template(
+            [{"role": "user", "content": content}],
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
+
+
 class OVLfm3OmniAudioOutEmbeddings(OVModelPart):
     """LFM3-Omni speech frame embeddings: `codes` (num_frames, num_codebooks) -> (num_frames, hidden_size)."""
 
@@ -9201,6 +9296,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "deepseek_ocr2": _OVDeepseekOCR2ForCausalLM,
     "lfm3_vl": _OVLfm3VlForCausalLM,
     "lfm3_omni": _OVLfm3OmniForCausalLM,
+    "inkling2_loop": _OVInkling2LoopForCausalLM,
 }
 
 SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING = {
