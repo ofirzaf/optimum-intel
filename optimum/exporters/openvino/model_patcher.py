@@ -9263,21 +9263,30 @@ def inkling2_loop_dynamic_short_conv_forward(
 
 
 # https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L111
-# Patches `eager_attention_forward` of the Inkling2 loop modeling file.
-# - Decoder attention (with sinks): `mask + bias` is added in one Add and the sink logit is appended in the form
-#   traced for gpt-oss, so that the attention is fused into a ScaledDotProductAttention with sinks.
-# - Residual attention over the block states (no sinks, a few rows per token, no cache): written with the softmax
-#   over the second-to-last axis, so that it is not fused into ScaledDotProductAttention, which SDPAToPagedAttention
-#   would otherwise try to convert.
+# Patches `eager_attention_forward` of the Inkling2 loop modeling file for the decoder attention (the one with
+# sinks): `mask + bias` is added in one Add and the sink logit is appended in the form traced for gpt-oss, so that the
+# attention is fused into a ScaledDotProductAttention with sinks. The small residual attentions over the block states
+# (no sinks, no cache) keep the model's own function `orig_attention_forward`; they are not fused into
+# ScaledDotProductAttention.
 def inkling2_loop_attention_forward(
-    module, query, key, value, attention_mask, scaling, dropout=0.0, position_bias=None, sinks=None, **kwargs
+    orig_attention_forward,
+    module,
+    query,
+    key,
+    value,
+    attention_mask,
+    scaling,
+    dropout=0.0,
+    position_bias=None,
+    sinks=None,
+    **kwargs,
 ):
-    if sinks is None:
-        scores = torch.matmul(key, query.transpose(-1, -2)) * scaling
-        attn_weights = F.softmax(scores, dim=-2).transpose(-1, -2)
-        return torch.matmul(attn_weights, value).transpose(1, 2).contiguous(), attn_weights
-
     from transformers.models.inkling2_loop.modeling_inkling2_loop import repeat_kv as inkling2_loop_repeat_kv
+
+    if sinks is None:
+        return orig_attention_forward(
+            module, query, key, value, attention_mask, scaling, dropout=dropout, position_bias=position_bias, **kwargs
+        )
 
     key_states = inkling2_loop_repeat_kv(key, module.num_key_value_groups)
     value_states = inkling2_loop_repeat_kv(value, module.num_key_value_groups)
@@ -9386,7 +9395,9 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
         self._orig_modeling_functions = {
             name: getattr(modeling, name) for name in ("eager_attention_forward", "get_relative_distance")
         }
-        modeling.eager_attention_forward = inkling2_loop_attention_forward
+        modeling.eager_attention_forward = functools.partial(
+            inkling2_loop_attention_forward, modeling.eager_attention_forward
+        )
         modeling.get_relative_distance = inkling2_loop_get_relative_distance
         module_forwards = {
             modeling.Inkling2LoopShortConvolution: inkling2_loop_short_conv_forward,
