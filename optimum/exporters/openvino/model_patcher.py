@@ -12355,7 +12355,8 @@ class _MTPDynamicCache:
             return self.key_cache[layer_idx].shape[-2]
         return 0
 
-    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+    # transformers >= 5.24 calls `update(key, value, layer_idx, kwargs=kwargs)`, earlier versions pass `cache_kwargs`
+    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
         if self.key_cache[layer_idx] is not None:
             key_states = torch.cat([self.key_cache[layer_idx], key_states], dim=2)
             value_states = torch.cat([self.value_cache[layer_idx], value_states], dim=2)
