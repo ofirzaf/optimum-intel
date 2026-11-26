@@ -9229,10 +9229,22 @@ def inkling2_loop_short_conv_forward(
     slot = cache.conv_slot(self.layer_idx + cache_offset, self.conv_idx)
     # conv_mask zeroes the padded tokens, it is all ones for decoding steps
     stream = (hidden_states * conv_mask).transpose(1, 2)
+    scale = math.sqrt(self.conv_kernel_size + 1)
+    if "conv_fold" in _inkling2_loop_export_forms():
+        # (conv(x) + x) / scale as one convolution: the convolution is depthwise without bias, its last tap is the
+        # current token, so the residual is 1 added to that tap (folded into the weight constant on conversion).
+        # Differs from the model only at padded tokens, where it adds the masked input.
+        weight = self.conv1d.weight / scale
+        current_tap = torch.zeros_like(weight)
+        current_tap[:, :, -1] = 1.0 / scale
+        conv_out, cache.new_conv_states[slot] = ov_causal_conv1d(
+            cache.conv_states[slot], stream, weight + current_tap, None
+        )
+        return conv_out.transpose(1, 2)
     conv_out, cache.new_conv_states[slot] = ov_causal_conv1d(
         cache.conv_states[slot], stream, self.conv1d.weight, self.conv1d.bias
     )
-    return (conv_out.transpose(1, 2) + hidden_states) / math.sqrt(self.conv_kernel_size + 1)
+    return (conv_out.transpose(1, 2) + hidden_states) / scale
 
 
 # https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L415
@@ -9329,6 +9341,148 @@ def inkling2_loop_sparse_moe_block_forward(self, hidden_states):
     next_states = next_states.view(num_experts, batch_size, -1, hidden_dim)
     next_states = next_states * new_routing_weights.transpose(0, 1).view(num_experts, batch_size, -1)[..., None]
     return next_states.sum(dim=0).view(batch_size, sequence_length, hidden_dim)
+
+
+# Equal forms of small parts of the Inkling2 loop model that the GPU plugin fuses into fewer primitives. A decode step
+# of this model is bound by the number of primitives (about 4800), not by their compute. Each form is switched on by
+# its name in the environment variable INKLING2_EXPORT_FORMS (comma separated); none is on by default.
+#   clip_rms     L2 clip as `x * rsqrt(mean(x^2))` (one RMS primitive that sums in f32) and a per-element choice
+#   clip_scalar  L2 clip with the scale of each head computed without the 1e-6 term (no f32 island in f16 inference)
+#   gate_sigmoid message gate with sigmoid in place of tanh (sigmoid is fused into the projection)
+#   residual_fc  residual attention with the scaled learned query as the weight of a MatMul
+#   conv_fold    residual and output scale of the short convolutions folded into their weights
+INKLING2_LOOP_EXPORT_FORMS = ("clip_rms", "clip_scalar", "gate_sigmoid", "residual_fc", "conv_fold")
+
+
+def _inkling2_loop_export_forms():
+    forms = {form for form in os.environ.get("INKLING2_EXPORT_FORMS", "").split(",") if form}
+    unknown = forms - set(INKLING2_LOOP_EXPORT_FORMS)
+    if unknown or {"clip_rms", "clip_scalar"} <= forms:
+        raise ValueError(f"INKLING2_EXPORT_FORMS: unknown or conflicting forms {sorted(unknown or forms)}")
+    return forms
+
+
+def _inkling2_loop_l2_clip_rms(hidden_states, threshold):
+    # `limit` is hidden_states scaled to the length `threshold`: threshold * x / |x| = (threshold / sqrt(dim)) * x *
+    # rsqrt(mean(x^2)), which OpenVINO fuses into RMS. The clip keeps hidden_states when it is the shorter one. Both
+    # have the same sign in every element, so that is the element with the smaller magnitude: the positive part of
+    # the minimum plus the negative part of the maximum. The 1e-12 only keeps a zero vector finite (the model's own
+    # 1e-6 on the norm changes the result by 1e-6 relative at most).
+    mean_square = hidden_states.square().mean(-1, keepdim=True)
+    limit = hidden_states * torch.rsqrt(mean_square + 1e-12) * (threshold / math.sqrt(hidden_states.shape[-1]))
+    # Written with relu only: an activation is fused into the Minimum / Maximum in front of it, a clamp(max=0) is
+    # a second Minimum.
+    lower, upper = torch.minimum(hidden_states, limit), torch.maximum(hidden_states, limit)
+    return torch.relu(lower) - torch.relu(-upper)
+
+
+def _inkling2_loop_l2_clip_scalar(hidden_states, threshold):
+    # threshold / norm is positive, so clamp(0, 1) is clamp(max=1): a Clamp op is fused as an activation, a
+    # Minimum is not. A zero vector gives inf, which the clamp turns into 1.
+    norm = torch.linalg.vector_norm(hidden_states, dim=-1, keepdim=True)
+    return hidden_states * (threshold / norm).clamp(0.0, 1.0)
+
+
+def _inkling2_loop_l2_clip(hidden_states, threshold, form):
+    clip = _inkling2_loop_l2_clip_rms if form == "clip_rms" else _inkling2_loop_l2_clip_scalar
+    return clip(hidden_states, threshold)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L183
+# Patches `Inkling2LoopL2Clip.forward` (forms clip_rms, clip_scalar)
+def inkling2_loop_l2_clip_forward(form, self, hidden_states):
+    input_dtype = hidden_states.dtype
+    return _inkling2_loop_l2_clip(hidden_states.float(), self.threshold, form).to(input_dtype)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L198
+# Patches `Inkling2LoopScaledL2Clip.forward` (forms clip_rms, clip_scalar)
+def inkling2_loop_scaled_l2_clip_forward(form, self, hidden_states, position_ids=None):
+    input_dtype = hidden_states.dtype
+    hidden_states = hidden_states.float() * self.scale.float()
+    return _inkling2_loop_l2_clip(hidden_states, self.threshold, form).to(input_dtype)
+
+
+def _inkling2_loop_scaled_l2_clip_of_projection(norm, states, head_dim, position_ids, form):
+    """
+    `norm` (`Inkling2LoopScaledL2Clip` or `Inkling2LoopLogScaledL2Clip`) on the output of a projection, before its
+    split into heads: (..., num_heads * head_dim). The learned scale is applied before the split, where it is a
+    Multiply right behind the MatMul and is fused into it; behind the Reshape it is a primitive of its own.
+    """
+    input_dtype = states.dtype
+    states = states.float() * norm.scale.float().reshape(-1)
+    states = states.view(*states.shape[:-1], -1, head_dim)
+    if hasattr(norm, "l2_clip"):
+        states = _inkling2_loop_l2_clip(states, norm.l2_clip.threshold, form).to(input_dtype)
+        return norm.log_scale(states, position_ids)
+    return _inkling2_loop_l2_clip(states, norm.threshold, form).to(input_dtype)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L472
+# Patches `Inkling2LoopQueryProjection.forward` (forms clip_rms, clip_scalar)
+def inkling2_loop_query_projection_forward(form, self, hidden_states, position_ids):
+    states = self.linear(hidden_states)
+    return _inkling2_loop_scaled_l2_clip_of_projection(self.norm, states, self.head_dim, position_ids, form).transpose(
+        1, 2
+    )
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L260
+# Patches `Inkling2LoopRelativePositionBias.forward` (forms clip_rms, clip_scalar): the first two lines; the rest is
+# the model's code.
+def inkling2_loop_relative_position_bias_forward(form, self, hidden_states, relative_distance, position_ids):
+    relative_states = _inkling2_loop_scaled_l2_clip_of_projection(
+        self.norm, self.linear(hidden_states), self.linear.out_features // self.num_heads, position_ids, form
+    )
+
+    # relative_states: [batch, q_len, num_heads, d_rel] -> bias: [batch, num_heads, q_len, kv_len]
+    rel_logits = (relative_states @ self.proj).transpose(1, 2)
+    gather_index = relative_distance.clamp(0, self.rel_extent - 1).expand(*rel_logits.shape[:2], -1, -1)
+    position_bias = rel_logits.gather(-1, gather_index)
+    return position_bias.masked_fill((relative_distance < 0) | (relative_distance >= self.rel_extent), 0.0)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L89
+# Patches `Inkling2LoopMessageGate.forward` (form gate_sigmoid): 1 - tanh(x) = 2 * sigmoid(-2x) and
+# tanh(x) = 2 * sigmoid(2x) - 1, with the factors of x folded into the projection weights.
+def inkling2_loop_message_gate_sigmoid_forward(self, hidden_states, message):
+    hidden_states, message = hidden_states.float(), message.float()
+    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
+
+    keep = torch.sigmoid(F.linear(gate_hidden_states, -2.0 * self.forget_gate_proj.weight))
+    take = torch.sigmoid(F.linear(gate_hidden_states, 2.0 * self.message_gate_proj.weight))
+    return 2.0 * keep * hidden_states + (2.0 * take - 1.0) * message
+
+
+def _inkling2_loop_residual_attention_fc(norm, query, block_states, partial_block_states):
+    # The model's attention with one head over the whole hidden vector: softmax(query @ states^T * scale) @ states.
+    # The query is a learned constant, so the scores are a MatMul of the states with a constant weight
+    # (FullyConnected) with the scale folded in. No ScaledDotProductAttention is formed: the GPU plugin has no
+    # attention kernel for a head of this size and would decompose it into two Gemm, a Multiply and a Softmax.
+    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    stacked_states = norm(stacked_states)
+    weight = query.float() * query.shape[-1] ** -0.5
+    # (batch, seq_len, num_states, num_queries)
+    scores = torch.matmul(stacked_states, weight.transpose(0, 1))
+    attn_weights = F.softmax(scores, dim=-2)
+    # (batch, seq_len, num_queries, hidden_size)
+    return torch.matmul(attn_weights.transpose(-1, -2), stacked_states)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L838
+# Patches `Inkling2LoopBlockAttentionResidual.forward` (form residual_fc)
+def inkling2_loop_block_attention_residual_fc_forward(self, block_states, partial_block_states):
+    query = self.query.view(-1, self.query.shape[-1])
+    return _inkling2_loop_residual_attention_fc(self.norm, query, block_states, partial_block_states).unbind(-2)
+
+
+# https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L158
+# Patches `Inkling2LoopMessageAttentionResidual.forward` (form residual_fc)
+def inkling2_loop_message_attention_residual_fc_forward(self, block_states, partial_block_states, loop_layer_idx):
+    return _inkling2_loop_residual_attention_fc(
+        self.norm, self.query[loop_layer_idx], block_states, partial_block_states
+    )
 
 
 # https://github.com/huggingface/transformers/blob/v5.24.0/src/transformers/models/inkling2_loop/modeling_inkling2_loop.py#L1308
@@ -9449,6 +9603,29 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
             modeling.Inkling2LoopDynamicShortConvolution: inkling2_loop_dynamic_short_conv_forward,
             modeling.Inkling2LoopSparseMoeBlock: inkling2_loop_sparse_moe_block_forward,
         }
+        forms = _inkling2_loop_export_forms()
+        clip_form = next((form for form in ("clip_rms", "clip_scalar") if form in forms), None)
+        if clip_form:
+            # `Inkling2LoopLogScaledL2Clip` calls an `Inkling2LoopL2Clip`
+            module_forwards[modeling.Inkling2LoopL2Clip] = functools.partial(inkling2_loop_l2_clip_forward, clip_form)
+            module_forwards[modeling.Inkling2LoopScaledL2Clip] = functools.partial(
+                inkling2_loop_scaled_l2_clip_forward, clip_form
+            )
+            module_forwards[modeling.Inkling2LoopQueryProjection] = functools.partial(
+                inkling2_loop_query_projection_forward, clip_form
+            )
+            module_forwards[modeling.Inkling2LoopRelativePositionBias] = functools.partial(
+                inkling2_loop_relative_position_bias_forward, clip_form
+            )
+        if "gate_sigmoid" in forms:
+            module_forwards[modeling.Inkling2LoopMessageGate] = inkling2_loop_message_gate_sigmoid_forward
+        if "residual_fc" in forms:
+            module_forwards[modeling.Inkling2LoopBlockAttentionResidual] = (
+                inkling2_loop_block_attention_residual_fc_forward
+            )
+            module_forwards[modeling.Inkling2LoopMessageAttentionResidual] = (
+                inkling2_loop_message_attention_residual_fc_forward
+            )
         self._patched_modules = []
         for module in self._text_model.modules():
             if type(module) in module_forwards:
