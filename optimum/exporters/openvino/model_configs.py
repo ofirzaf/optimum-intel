@@ -8118,7 +8118,11 @@ class Inkling2LoopOpenVINOConfig(BaseVLMOpenVINOConfig):
         if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
             # embedding lookup followed by its RMS norm, as the language model applies it to input_ids
             text_embedding = model.get_input_embeddings()
-            text_embedding.config = model.config
+            # A copy without the checkpoint's `quantization_config` (see `inkling2_loop_hide_checkpoint_quantization`):
+            # this sub-model is exported with the generic patcher.
+            text_embedding.config = copy.copy(model.config)
+            if isinstance(getattr(text_embedding.config, "quantization_config", None), dict):
+                del text_embedding.config.quantization_config
             return text_embedding
 
         # the language model and vision patchers take the full model

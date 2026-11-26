@@ -9379,6 +9379,34 @@ def inkling2_loop_language_model_forward(
     return logits, cache.present()
 
 
+def inkling2_loop_hide_checkpoint_quantization(model):
+    """
+    The released checkpoints describe their own weight format in the config (`quantization_config` as a plain dict:
+    NVFP4 and MXFP8 expert weights, which transformers expands to floating point on load). OpenVINO's PyTorch
+    frontend takes any `config.quantization_config` for an AWQ or GPTQ model and reads its `quant_method` attribute,
+    which fails on a dict. The loaded weights are plain tensors, so the field is removed for the conversion (a None
+    value fails too: the frontend looks for `sym` in it).
+
+    Returns the hidden values for `inkling2_loop_restore_checkpoint_quantization`.
+    """
+    hidden = []
+    seen = set()
+    for module in model.modules():
+        config = getattr(module, "config", None)
+        if config is None or id(config) in seen:
+            continue
+        seen.add(id(config))
+        if isinstance(getattr(config, "quantization_config", None), dict):
+            hidden.append((config, config.quantization_config))
+            del config.quantization_config
+    return hidden
+
+
+def inkling2_loop_restore_checkpoint_quantization(hidden):
+    for config, quantization_config in hidden:
+        config.quantization_config = quantization_config
+
+
 class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
     """
     Installs the replaced forwards of the Inkling2 loop language model for the time of the export: on the short
@@ -9389,6 +9417,7 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
         import transformers.models.inkling2_loop.modeling_inkling2_loop as modeling
 
         super().__enter__()
+        self._hidden_quantization_configs = inkling2_loop_hide_checkpoint_quantization(self._model)
         if self._text_model.config._attn_implementation not in (None, "eager"):
             raise ValueError("Inkling2 loop export supports only the eager attention implementation")
         self._modeling = modeling
@@ -9413,6 +9442,7 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
+        inkling2_loop_restore_checkpoint_quantization(self._hidden_quantization_configs)
         for name, function in self._orig_modeling_functions.items():
             setattr(self._modeling, name, function)
         for module in self._patched_modules:
@@ -9586,6 +9616,14 @@ def inkling2_loop_vision_embeddings_forward(self, pixel_values):
 
 class Inkling2LoopVisionEmbeddingsPatcher(_Lfm3ForwardReplacingPatcher):
     _FORWARD = inkling2_loop_vision_embeddings_forward
+
+    def __enter__(self):
+        super().__enter__()
+        self._hidden_quantization_configs = inkling2_loop_hide_checkpoint_quantization(self._model)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        inkling2_loop_restore_checkpoint_quantization(self._hidden_quantization_configs)
 
 
 # Copied from https://github.com/huggingface/transformers/blob/v4.56.0/src/transformers/models/gpt_oss/modeling_gpt_oss.py#L81
