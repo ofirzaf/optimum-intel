@@ -9284,6 +9284,10 @@ def inkling2_loop_attention_forward(
     from transformers.models.inkling2_loop.modeling_inkling2_loop import repeat_kv as inkling2_loop_repeat_kv
 
     if sinks is None:
+        # The residual attentions over block states. They pass `hidden_size ** -0.5` with the size read from a traced
+        # shape, which leaves ShapeOf, Gather, Convert and Power in the graph: four GPU primitives per attention and
+        # decode step, about 380 in total. The size is the model's hidden size, so the scale is a constant.
+        scaling = module.config.hidden_size**-0.5
         return orig_attention_forward(
             module, query, key, value, attention_mask, scaling, dropout=dropout, position_bias=position_bias, **kwargs
         )
