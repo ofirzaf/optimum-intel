@@ -9344,18 +9344,26 @@ def inkling2_loop_sparse_moe_block_forward(self, hidden_states):
 
 
 # Equal forms of small parts of the Inkling2 loop model that the GPU plugin fuses into fewer primitives. A decode step
-# of this model is bound by the number of primitives (about 4800), not by their compute. Each form is switched on by
-# its name in the environment variable INKLING2_EXPORT_FORMS (comma separated); none is on by default.
+# of this model is bound by the number of primitives, not by their compute: 4848 per token with the model's own
+# forms, 3162 with the default forms below (31.4 and 25.9 ms per token for Inkling-2-Mini on an Arc Pro B70).
+# The environment variable INKLING2_EXPORT_FORMS (comma separated names) replaces the default set; an empty value
+# or "none" exports the model's own forms.
 #   clip_rms     L2 clip as `x * rsqrt(mean(x^2))` (one RMS primitive that sums in f32) and a per-element choice
 #   clip_scalar  L2 clip with the scale of each head computed without the 1e-6 term (no f32 island in f16 inference)
 #   gate_sigmoid message gate with sigmoid in place of tanh (sigmoid is fused into the projection)
 #   residual_fc  residual attention with the scaled learned query as the weight of a MatMul
 #   conv_fold    residual and output scale of the short convolutions folded into their weights
 INKLING2_LOOP_EXPORT_FORMS = ("clip_rms", "clip_scalar", "gate_sigmoid", "residual_fc", "conv_fold")
+# clip_rms and not clip_scalar: the scalar form is 1 ms per token faster, but its ReduceL2 squares in f16 on GPU and
+# returns a wrong vector when an element is above 256 (as the model's own form does); the RMS kernel squares in f32.
+INKLING2_LOOP_DEFAULT_EXPORT_FORMS = ("clip_rms", "gate_sigmoid", "residual_fc", "conv_fold")
 
 
 def _inkling2_loop_export_forms():
-    forms = {form for form in os.environ.get("INKLING2_EXPORT_FORMS", "").split(",") if form}
+    selected = os.environ.get("INKLING2_EXPORT_FORMS")
+    if selected is None:
+        return set(INKLING2_LOOP_DEFAULT_EXPORT_FORMS)
+    forms = {form for form in selected.split(",") if form and form != "none"}
     unknown = forms - set(INKLING2_LOOP_EXPORT_FORMS)
     if unknown or {"clip_rms", "clip_scalar"} <= forms:
         raise ValueError(f"INKLING2_EXPORT_FORMS: unknown or conflicting forms {sorted(unknown or forms)}")
