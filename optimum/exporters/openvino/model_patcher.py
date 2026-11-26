@@ -9322,9 +9322,9 @@ def inkling2_loop_sparse_moe_block_forward(self, hidden_states):
     hidden_states = hidden_states.repeat(num_experts, 1)
     hidden_states = hidden_states.view(num_experts, -1, hidden_dim)
 
-    gate_proj, up_proj = self.experts.gate_up_proj.chunk(2, dim=-2)
-    gate = torch.bmm(hidden_states, gate_proj.transpose(1, 2))
-    up = torch.bmm(hidden_states, up_proj.transpose(1, 2))
+    # The two halves of `gate_up_proj`, as separate tensors (see `_Inkling2LoopBasePatcher.__enter__`)
+    gate = torch.bmm(hidden_states, self._ov_gate_proj.transpose(1, 2))
+    up = torch.bmm(hidden_states, self._ov_up_proj.transpose(1, 2))
     next_states = torch.bmm(self.experts.act_fn(gate, up), self.experts.down_proj.transpose(1, 2))
     next_states = next_states.view(num_experts, batch_size, -1, hidden_dim)
     next_states = next_states * new_routing_weights.transpose(0, 1).view(num_experts, batch_size, -1)[..., None]
@@ -9439,6 +9439,17 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
                 module._orig_forward = module.forward
                 module.forward = types.MethodType(module_forwards[type(module)], module)
                 self._patched_modules.append(module)
+            if type(module) is modeling.Inkling2LoopSparseMoeBlock:
+                # The gate and up weights of the experts are one parameter. Split in the traced graph, they stay one
+                # constant behind a Split when the checkpoint is loaded in 16 bits (the Split is not folded then):
+                # weight compression skips it and OpenVINO does not recognize the MoE block. So each half is its own
+                # tensor for the export. The parameter is emptied meanwhile to keep the memory flat (the real model
+                # has 30 GB of these weights in 16 bits) and is put back in `__exit__`.
+                parameter = module.experts.gate_up_proj
+                gate_proj, up_proj = parameter.data.chunk(2, dim=-2)
+                module._ov_gate_proj = gate_proj.contiguous()
+                module._ov_up_proj = up_proj.contiguous()
+                parameter.data = parameter.data.new_empty(0)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -9448,6 +9459,9 @@ class _Inkling2LoopBasePatcher(_Lfm3BasePatcher):
         for module in self._patched_modules:
             module.forward = module._orig_forward
             del module._orig_forward
+            if hasattr(module, "_ov_gate_proj"):
+                module.experts.gate_up_proj.data = torch.cat([module._ov_gate_proj, module._ov_up_proj], dim=-2)
+                del module._ov_gate_proj, module._ov_up_proj
 
 
 class Inkling2LoopModelPatcher(_Inkling2LoopBasePatcher):
