@@ -61,6 +61,9 @@ DFLASH2_OPTIONAL_CONFIG_FIELDS = (
     "input_embedding_scale",
     "output_multiplier",
 )
+# Where the candidate selector applies final_logit_softcapping: to the unary draft logit before the selector's
+# transition score is added (the default, as the reference implementation does), or to the sum of both.
+DFLASH2_SELECTOR_SOFTCAP_MODES = ("before_correction", "after_correction")
 
 
 @dataclass(frozen=True)
@@ -101,7 +104,7 @@ def _normalize_dflash_config(config: PretrainedConfig, version: int) -> Dict[str
 
     config_fields = DFLASH_COMMON_CONFIG_FIELDS
     if version == 2:
-        config_fields += DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS
+        config_fields += DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS + ("selector_softcap_mode",)
     for name in config_fields:
         flat_value = getattr(config, name, None)
         if name in dflash_config:
@@ -163,8 +166,9 @@ def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, 
         raise ValueError("DFlash v2 dflash_config['selector_top_k'] must be between 1 and vocab_size.")
     if not _is_positive_int(num_target_layers):
         raise ValueError("DFlash v2 export requires a positive integer num_target_layers.")
-    if any(layer_id >= num_target_layers for layer_id in dflash_config["target_layer_ids"]):
-        raise ValueError("DFlash v2 dflash_config['target_layer_ids'] must be smaller than num_target_layers.")
+    # The id num_target_layers names the target's final-norm state, which the target's annotation resolves.
+    if any(layer_id > num_target_layers for layer_id in dflash_config["target_layer_ids"]):
+        raise ValueError("DFlash v2 dflash_config['target_layer_ids'] must not exceed num_target_layers.")
 
     for name in ("input_embedding_scale", "output_multiplier"):
         value = dflash_config.get(name)
@@ -181,6 +185,13 @@ def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, 
         or final_logit_softcapping < 0
     ):
         raise ValueError("DFlash v2 dflash_config['final_logit_softcapping'] must be a finite non-negative number.")
+
+    selector_softcap_mode = dflash_config.get("selector_softcap_mode", DFLASH2_SELECTOR_SOFTCAP_MODES[0])
+    if selector_softcap_mode not in DFLASH2_SELECTOR_SOFTCAP_MODES:
+        raise ValueError(
+            "DFlash v2 dflash_config['selector_softcap_mode'] must be one of "
+            f"{', '.join(DFLASH2_SELECTOR_SOFTCAP_MODES)}, got {selector_softcap_mode!r}."
+        )
 
 
 def _is_positive_int(value: Any) -> bool:

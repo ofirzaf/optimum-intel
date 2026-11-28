@@ -11480,15 +11480,24 @@ class DFlash2MarkovHeadForExport(MarkovHeadForExport):
         dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
         self.output_multiplier = dflash_config.get("output_multiplier", 1.0)
         self.final_logit_softcapping = dflash_config.get("final_logit_softcapping", 0.0)
+        self.softcap_after_correction = dflash_config.get("selector_softcap_mode") == "after_correction"
         # 16-bit export keeps module weights in checkpoint precision but casts bare parameters to float32.
         self.predecessor_lookup = nn.Embedding.from_pretrained(candidate_selector.predecessor_codebook, freeze=True)
         self.successor_lookup = nn.Embedding.from_pretrained(candidate_selector.successor_codebook, freeze=True)
 
+    def _softcap(self, scores: torch.Tensor) -> torch.Tensor:
+        if self.final_logit_softcapping > 0.0:
+            scores = torch.tanh(scores / self.final_logit_softcapping) * self.final_logit_softcapping
+        return scores
+
     def unary_scores(self, unary_logits: torch.Tensor) -> torch.Tensor:
         unary_scores = unary_logits.to(torch.float32) * self.output_multiplier
-        if self.final_logit_softcapping > 0.0:
-            unary_scores = torch.tanh(unary_scores / self.final_logit_softcapping) * self.final_logit_softcapping
-        return unary_scores
+        return unary_scores if self.softcap_after_correction else self._softcap(unary_scores)
+
+    def score_candidates(self, *args, **kwargs) -> Tuple[torch.Tensor, torch.Tensor]:
+        edge_scores, candidate_ids = super().score_candidates(*args, **kwargs)
+        # selector_softcap_mode after_correction: the softcap applies to the unary score plus the transition score
+        return (self._softcap(edge_scores) if self.softcap_after_correction else edge_scores), candidate_ids
 
     def transition_scores(
         self,

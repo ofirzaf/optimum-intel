@@ -24,6 +24,7 @@ from unittest.mock import patch
 import nncf
 import numpy as np
 import openvino as ov
+import openvino.opset13
 import torch
 from openvino._offline_transformations import paged_attention_transformation
 from parameterized import parameterized
@@ -43,6 +44,7 @@ from optimum.exporters.openvino.dflash_utils import (
 )
 from optimum.exporters.openvino.model_configs import Qwen3OpenVINOConfig
 from optimum.exporters.openvino.model_patcher import (
+    DFlash2MarkovHeadForExport,
     DSparkVanillaMarkovHead,
     DSparkVanillaMarkovHeadForExport,
     Qwen3DFlash2ForCausalLM,
@@ -156,6 +158,83 @@ class DFlashExportTest(unittest.TestCase):
             annotated_model = ov.Core().read_model(annotated_dir / model_filename)
             locators = self._assert_hidden_state_rt_info_is_valid(annotated_model)
             self.assertEqual(len(locators), model.config.get_text_config().num_hidden_layers)
+
+    def test_hidden_state_locators_for_a_looped_stack(self):
+        # Four layers, layers 1 and 2 run twice (visits 0 1 2 1 2 3); the second pass restarts from the output of
+        # layer 0 and reads the first pass through a message, as the Inkling2 loop does.
+        from types import SimpleNamespace
+
+        from optimum.exporters.openvino.utils_annotations import discover_hidden_state_rt_info
+
+        class Layer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = torch.nn.Linear(8, 8)
+
+            def forward(self, hidden_states, message=None):
+                update = hidden_states if message is None else hidden_states + message
+                return hidden_states + torch.tanh(self.proj(update))
+
+        class LoopLayer(Layer):
+            pass
+
+        class LoopedModel(torch.nn.Module):
+            # A transformers OutputRecorder: num_hidden_layers_key exists only in recent versions
+            can_record_outputs = {
+                "hidden_states": SimpleNamespace(
+                    target_class=(Layer, LoopLayer), num_hidden_layers_key="num_layer_visits"
+                )
+            }
+
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([Layer(), LoopLayer(), LoopLayer(), Layer()])
+                self.norm = torch.nn.LayerNorm(8)
+                self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+            def forward(self, inputs_embeds):
+                pre_loop = self.layers[0](inputs_embeds)
+                first_pass = self.layers[2](self.layers[1](pre_loop))
+                second_pass = self.layers[2](self.layers[1](pre_loop, first_pass), first_pass)
+                return self.lm_head(self.norm(self.layers[3](second_pass)))
+
+        class Config:
+            hidden_size = 8
+            num_hidden_layers = 4
+            num_layer_visits = 6
+
+        torch.manual_seed(0)
+        source_model = LoopedModel().eval()
+        ov_model = ov.convert_model(source_model, example_input=torch.randn(1, 3, 8))
+        ov_model.reshape({0: ov.PartialShape([-1, -1, 8])})
+
+        # The value of every key, computed in PyTorch
+        with torch.no_grad():
+            embeds = torch.randn(1, 3, 8)
+            v0 = source_model.layers[0](embeds)
+            v1 = source_model.layers[1](v0)
+            v2 = source_model.layers[2](v1)
+            v3 = source_model.layers[1](v0, v2)
+            v4 = source_model.layers[2](v3, v2)
+            final = source_model.norm(source_model.layers[3](v4))
+        expected = {
+            False: {0: v0, 1: v1, 2: v2, 3: v3, 4: v4, 5: final},
+            True: {1: v0, 2: v1, 3: v0, 4: v3, 5: v4, 6: final},
+        }
+        for layer_inputs, values in expected.items():
+            layers = discover_hidden_state_rt_info(source_model, ov_model, Config(), layer_inputs)["layers"]
+            self.assertEqual(set(layers), {str(key) for key in values})
+            probe = ov_model.clone()
+            by_name = {op.get_friendly_name(): op for op in probe.get_ops()}
+            results = [
+                ov.opset13.result(by_name[layers[str(key)]["producer"]].output(layers[str(key)]["output_index"]))
+                for key in values
+            ]
+            probe.add_results(results)
+            # The added results follow the model's logits output
+            outputs = list(ov.Core().compile_model(probe, "CPU", F32_CONFIG)(embeds.numpy()).values())[1:]
+            for output, (key, value) in zip(outputs, values.items()):
+                np.testing.assert_allclose(output, value.numpy(), atol=1e-5, err_msg=f"key {key}")
 
     @parameterized.expand(("qwen3", "qwen3_moe"))
     def test_export_hidden_state_locators_for_representative_decoder_models(self, model_type):
@@ -667,6 +746,53 @@ class DFlash2ExportTest(unittest.TestCase):
         v1_config.architectures = ["DFlashDraftModel"]
         self.assertEqual(parse_and_validate_dflash_config(v1_config).version, 1)
 
+        # The id num_target_layers names the target's final-norm state.
+        final_norm_config = deepcopy(config)
+        final_norm_config.dflash_config["target_layer_ids"] = [0, config.num_target_layers]
+        self.assertEqual(
+            parse_and_validate_dflash_config(final_norm_config).values["target_layer_ids"],
+            [0, config.num_target_layers],
+        )
+
+    def test_selector_softcap_mode(self):
+        # before_correction (the default) softcaps the unary score; after_correction softcaps unary plus transition.
+        model = self._model()
+        top_k = 4
+        torch.manual_seed(0)
+        draft_logits = torch.randn(3, model.config.vocab_size) * 40
+        draft_hidden_states = torch.randn(3, model.config.hidden_size)
+        anchor_token_ids = torch.tensor([7])
+        subsequence_begins = torch.tensor([0, 3])
+        dflash_config = model.config.dflash_config
+        softcap = dflash_config["final_logit_softcapping"]
+        self.assertGreater(softcap, 0.0)
+        with torch.no_grad():
+            before_correction, candidate_ids = self._reference_edges(
+                model, draft_logits, draft_hidden_states, anchor_token_ids[0], top_k
+            )
+            unary_scores = draft_logits.topk(top_k, dim=-1).values * dflash_config["output_multiplier"]
+            unary_softcapped = torch.tanh(unary_scores / softcap) * softcap
+            after_correction = (
+                torch.tanh((before_correction - unary_softcapped.unsqueeze(-2) + unary_scores.unsqueeze(-2)) / softcap)
+                * softcap
+            )
+        for mode, expected in (
+            (None, before_correction),
+            ("before_correction", before_correction),
+            ("after_correction", after_correction),
+        ):
+            with self.subTest(mode=mode):
+                config = deepcopy(model.config)
+                if mode is not None:
+                    config.dflash_config["selector_softcap_mode"] = mode
+                head = DFlash2MarkovHeadForExport(model.candidate_selector, config, top_k)
+                with torch.no_grad():
+                    edges, ids = head.score_candidates(
+                        draft_logits, anchor_token_ids, subsequence_begins, top_k, draft_hidden_states
+                    )
+                self.assertTrue(torch.equal(ids, candidate_ids))
+                torch.testing.assert_close(edges, expected, rtol=1e-5, atol=1e-5)
+
     # The tiny draft has 2 target layers and a vocabulary of 151936 tokens.
     @parameterized.expand(
         (
@@ -674,7 +800,8 @@ class DFlash2ExportTest(unittest.TestCase):
             ("zero_multiplier", {}, {"output_multiplier": 0.0}, "finite positive"),
             ("missing_selector_rank", {}, {"selector_rank": None}, "selector_rank"),
             ("conv_group_size", {}, {"conv_group_size": 7}, "positive divisor"),
-            ("target_layer_id", {}, {"target_layer_ids": [2]}, "smaller than num_target_layers"),
+            ("target_layer_id", {}, {"target_layer_ids": [3]}, "must not exceed num_target_layers"),
+            ("selector_softcap_mode", {}, {"selector_softcap_mode": "after"}, "selector_softcap_mode"),
             ("duplicate_target_layer_ids", {}, {"target_layer_ids": [0, 0]}, "unique non-negative"),
             ("mask_token_id", {}, {"mask_token_id": 151936}, "mask_token_id"),
             ("flat_conflict", {"selector_rank": 9}, {}, "conflicting nested and flat"),
