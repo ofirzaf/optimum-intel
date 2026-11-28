@@ -188,10 +188,11 @@ def _save_model(
             markov_head=getattr(config, "markov_head", None),
             markov_head_model=getattr(config, "markov_head_model", False),
         )
+    model_type = getattr(getattr(source_model, "config", None), "model_type", None)
     if (
         source_model is not None
         and not is_dflash
-        and getattr(getattr(source_model, "config", None), "model_type", None)
+        and model_type
         in {
             "qwen3",
             "qwen3_moe",
@@ -203,9 +204,13 @@ def _save_model(
             "muse_glimmer",
             "muse_glimmer_text",
             "minicpmv4_7",
+            "inkling2_loop",
+            "inkling2_loop_text",
         }
     ):
-        add_hidden_states_rt_info(source_model, model, config)
+        # Drafts of these targets read the state passed into a decoder-layer run, not the run's output
+        layer_inputs = model_type in {"inkling2_loop", "inkling2_loop_text"}
+        add_hidden_states_rt_info(source_model, model, config, layer_inputs=layer_inputs)
 
     save_model(model, path, compress_to_fp16)
     del model
