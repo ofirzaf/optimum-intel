@@ -473,6 +473,13 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "quant_method": OVQuantizationMethod.AWQ,
         "group_size_fallback": "adjust",
     },
+    "thinkingmachines/Inkling-2-Mini": {
+        "bits": 4,
+        "sym": False,
+        "group_size": 64,
+        "ratio": 1.0,
+        "group_size_fallback": "ignore",
+    },
     "google/gemma-4-31B-it": {
         "bits": 4,
         "sym": False,
